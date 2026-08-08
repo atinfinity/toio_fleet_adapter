@@ -1,0 +1,62 @@
+# Fleet configuration for toio cubes on the A4 play mat.
+#
+# The rmf_fleet section follows the EasyFullControl
+# FleetConfiguration.from_config_files() schema. The toio section is
+# ignored by RMF and holds toio-specific settings read by fleet_adapter.py.
+#
+# Scale note: toio cubes are 0.032 m square and the A3 mat is only
+# 0.30 x 0.20 m, roughly 1/10 of what RMF defaults assume. All geometry
+# related values (footprint, merge distances, lane lengths) are scaled
+# down accordingly (see ADR-3 of the project design notes).
+rmf_fleet:
+  name: "toio"
+  limits:
+    linear: [0.1, 0.3]     # velocity [m/s], acceleration [m/s^2]
+    angular: [1.5, 3.0]    # velocity [rad/s], acceleration [rad/s^2]
+  profile:
+    footprint: 0.023       # circumscribed radius of the 0.032 m cube [m]
+    vicinity: 0.06
+  reversible: false
+  battery_system:
+    voltage: 3.7           # [V]
+    capacity: 0.13         # [Ahr]
+    charging_current: 0.26 # [A]
+  mechanical_system:
+    mass: 0.061            # [kg]
+    moment_of_inertia: 0.00002
+    friction_coefficient: 0.2
+  ambient_system:
+    power: 0.05            # [W]
+  tool_system:
+    power: 0.0
+  recharge_threshold: 0.2
+  recharge_soc: 1.0
+  account_for_battery_drain: true
+  publish_fleet_state: 10.0
+  task_capabilities:
+    loop: true
+    delivery: false
+    clean: false
+  finishing_request: "charge"
+  # Small-scale tuning: RMF defaults assume meter-scale environments
+  max_merge_waypoint_distance: 0.02
+  max_merge_lane_distance: 0.15
+  min_lane_length: 0.005
+  robots:
+    toio1:
+      charger: "charger_1"
+    toio2:
+      charger: "charger_2"
+
+# toio-specific settings (not part of the RMF schema)
+toio:
+  robot_state_update_frequency: 10.0
+  battery_full_level: 100.0  # value of /toio/battery_level at full charge
+  pose_timeout: 5.0          # [s] drop state updates when pose is older
+  robots:
+    toio1:
+      namespace: "toio1"
+      map: "L1"
+    toio2:
+      namespace: "toio2"
+      map: "L1"

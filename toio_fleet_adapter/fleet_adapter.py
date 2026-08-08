@@ -1,0 +1,176 @@
+# Copyright 2026
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+Open-RMF EasyFullControl fleet adapter for toio Core Cubes.
+
+Based on rmf_demos_fleet_adapter, with the REST fleet-manager layer
+replaced by direct per-robot Nav2 connections (see nav2_bridge).
+"""
+
+import argparse
+import sys
+import threading
+import time
+
+import rclpy
+from rclpy.duration import Duration
+import rclpy.node
+from rclpy.parameter import Parameter
+
+import rmf_adapter
+from rmf_adapter import Adapter
+import rmf_adapter.easy_full_control as rmf_easy
+
+from tf2_ros.buffer import Buffer
+from tf2_ros.transform_listener import TransformListener
+
+import yaml
+
+from .nav2_bridge import ToioNav2Bridge
+from .robot_adapter import RobotAdapter
+
+
+def main(argv=sys.argv):
+    rclpy.init(args=argv)
+    rmf_adapter.init_rclcpp()
+    args_without_ros = rclpy.utilities.remove_ros_args(argv)
+
+    parser = argparse.ArgumentParser(
+        prog='fleet_adapter',
+        description='Configure and spin up the toio fleet adapter')
+    parser.add_argument(
+        '-c', '--config_file', type=str, required=True,
+        help='Path to the config.yaml file')
+    parser.add_argument(
+        '-n', '--nav_graph', type=str, required=True,
+        help='Path to the nav_graph for this fleet adapter')
+    parser.add_argument(
+        '-sim', '--use_sim_time', action='store_true',
+        help='Use sim time, default: false')
+    args = parser.parse_args(args_without_ros[1:])
+    print('Starting toio fleet adapter...')
+
+    fleet_config = rmf_easy.FleetConfiguration.from_config_files(
+        args.config_file, args.nav_graph)
+    assert fleet_config, \
+        f'Failed to parse config file [{args.config_file}]'
+
+    with open(args.config_file, 'r') as f:
+        config_yaml = yaml.safe_load(f)
+    toio_config = config_yaml.get('toio', {})
+    robot_settings = toio_config.get('robots', {})
+    update_period = 1.0 / toio_config.get(
+        'robot_state_update_frequency', 10.0)
+    battery_full_level = toio_config.get('battery_full_level', 100.0)
+    pose_timeout = toio_config.get('pose_timeout', 5.0)
+
+    fleet_name = fleet_config.fleet_name
+    node = rclpy.node.Node(f'{fleet_name}_command_handle')
+
+    # Adapter.make() fails while the RMF schedule node is still coming up,
+    # which is a normal startup race in a single-launch bringup: keep
+    # retrying instead of dying
+    adapter = Adapter.make(f'{fleet_name}_fleet_adapter')
+    while adapter is None and rclpy.ok():
+        print('Waiting for the RMF schedule node before retrying...')
+        time.sleep(2.0)
+        adapter = Adapter.make(f'{fleet_name}_fleet_adapter')
+    assert adapter, (
+        'Unable to initialize fleet adapter. '
+        'Please ensure RMF Schedule Node is running')
+
+    use_sim_time = args.use_sim_time or (
+        node.get_parameter('use_sim_time').get_parameter_value().bool_value)
+    if use_sim_time:
+        param = Parameter('use_sim_time', Parameter.Type.BOOL, True)
+        node.set_parameters([param])
+        adapter.node.use_sim_time()
+
+    adapter.start()
+    time.sleep(1.0)
+
+    node.declare_parameter('server_uri', '')
+    server_uri = (
+        node.get_parameter('server_uri').get_parameter_value().string_value)
+    if server_uri == '':
+        server_uri = None
+    fleet_config.server_uri = server_uri
+
+    fleet_handle = adapter.add_easy_fleet(fleet_config)
+
+    # TF fallback for the robot positions (used in simulation, where the
+    # BLE node that publishes /toio/pose is not running)
+    tf_buffer = Buffer()
+    tf_listener = TransformListener(tf_buffer, node)
+    tf_listener  # Avoid unused variable warning
+
+    robots = {}
+    for robot_name in fleet_config.known_robots:
+        robot_config = fleet_config.get_known_robot_configuration(robot_name)
+        settings = robot_settings.get(robot_name, {})
+        bridge = ToioNav2Bridge(
+            node,
+            robot_name,
+            settings.get('namespace', robot_name),
+            map_name=settings.get('map', 'L1'),
+            battery_full_level=battery_full_level,
+            pose_timeout=pose_timeout,
+            tf_buffer=tf_buffer,
+            base_frame=settings.get('base_frame'),
+        )
+        robots[robot_name] = RobotAdapter(
+            robot_name, robot_config, node, bridge, fleet_handle)
+
+    def update_loop():
+        while rclpy.ok():
+            now = node.get_clock().now()
+            for robot in robots.values():
+                update_robot(robot)
+            next_wakeup = now + Duration(nanoseconds=update_period * 1e9)
+            while node.get_clock().now() < next_wakeup:
+                time.sleep(0.001)
+
+    update_thread = threading.Thread(target=update_loop, args=())
+    update_thread.daemon = True
+    update_thread.start()
+
+    rclpy_executor = rclpy.executors.SingleThreadedExecutor()
+    rclpy_executor.add_node(node)
+    rclpy_executor.spin()
+
+    node.destroy_node()
+    rclpy_executor.shutdown()
+    rclpy.shutdown()
+
+
+def update_robot(robot: RobotAdapter):
+    data = robot.bridge.get_data()
+    if data is None:
+        # Position unknown (e.g. BLE disconnected): skip reporting so RMF
+        # does not plan with a stale position
+        return
+
+    state = rmf_easy.RobotState(data.map, data.position, data.battery_soc)
+
+    if robot.update_handle is None:
+        robot.update_handle = robot.fleet_handle.add_robot(
+            robot.name, state, robot.configuration, robot.make_callbacks())
+        return
+
+    robot.update(state)
+
+
+if __name__ == '__main__':
+    main(sys.argv)
