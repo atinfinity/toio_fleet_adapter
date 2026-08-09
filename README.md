@@ -3,6 +3,49 @@
 toio Core Cube用のOpen-RMFフリートアダプタ(EasyFullControl API)。
 複数のtoioをRMFのタスク割当・交通調停の下で運用する。
 
+## 対応環境
+
+- Ubuntu 24.04
+- ROS 2 Jazzy(対応ディストリはJazzyのみ)
+- Open-RMF(`rmf_fleet_adapter_python` のEasyFullControl APIを使用)
+- Nav2(`NavigateToPose` アクション)
+
+## 関連パッケージとの関係
+
+本パッケージはRMFとNav2の間に立つ「フリートアダプタ」であり、地図資材・Nav2設定・
+ロボット本体は持たない。通常は [toio_rmf_bringup](https://github.com/atinfinity/toio_rmf_bringup)
+から一括起動される。
+
+```mermaid
+flowchart LR
+    RMF["Open-RMF コア<br/>rmf_traffic_ros2 / rmf_task_ros2<br/>(apt: ros-jazzy-*)"]
+    MAPS["toio_rmf_maps<br/>nav_graphs/0.yaml"]
+    FA["<b>toio_fleet_adapter</b><br/>EasyFullControl"]
+    NAV["toio_navigation<br/>Nav2"]
+    REAL["toio_ros2<br/>実機BLEブリッジ"]
+    SIM["toio_gazebo / toio_description<br/>シミュレーション"]
+    BRINGUP["toio_rmf_bringup<br/>一括起動"]
+
+    RMF <-->|"タスク割当・交通調停<br/>(EasyFullControl API)"| FA
+    MAPS -->|"navグラフ読込"| FA
+    FA -->|"/toioN/navigate_to_pose"| NAV
+    NAV -->|cmd_vel| REAL
+    NAV -->|cmd_vel| SIM
+    REAL -.->|"/toioN/toio/pose<br/>/toioN/toio/battery_state"| FA
+    SIM -.->|"TF map -> toioN/center"| FA
+    BRINGUP -.->|launch| FA
+    BRINGUP -.->|launch| NAV
+```
+
+| パッケージ | 入手方法 | 本パッケージとの関係 |
+|---|---|---|
+| Open-RMF一式 | apt (`ros-jazzy-rmf-dev` ほか) | EasyFullControl APIでタスク・交通調停を受ける |
+| [toio_rmf_maps](https://github.com/atinfinity/toio_rmf_maps) | ソース | navグラフ(`-n` 引数)を提供。RMF座標系=Nav2 map座標系の根拠 |
+| `toio_navigation` | ソース (`jazzy`) | `NavigateToPose` の相手。ロボット毎に名前空間付きで起動 |
+| `toio_ros2` | ソース (`jazzy`) | 実機。pose / battery_state の発行元(シミュレーション時は不要) |
+| `toio_gazebo` / `toio_description` | ソース | シミュレーション。poseはTFフォールバックで取得 |
+| [toio_rmf_bringup](https://github.com/atinfinity/toio_rmf_bringup) | ソース | 本アダプタを含む全体の一括起動 |
+
 ## 構成
 
 ```
