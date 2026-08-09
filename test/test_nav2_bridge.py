@@ -31,7 +31,7 @@ import rclpy
 from rclpy.action import ActionServer
 from rclpy.action import CancelResponse
 from rclpy.executors import MultiThreadedExecutor
-from sensor_msgs.msg import BatteryState
+from std_msgs.msg import Float32
 
 from toio_fleet_adapter.nav2_bridge import NAV_STATUS_ACTIVE
 from toio_fleet_adapter.nav2_bridge import NAV_STATUS_FAILED
@@ -170,7 +170,7 @@ def test_get_data_uses_pose_topic_and_battery(ros_env):
 
     pose_pub = helper.create_publisher(PoseStamped, f'/{NS}/toio/pose', 10)
     battery_pub = helper.create_publisher(
-        BatteryState, f'/{NS}/toio/battery_state', 10)
+        Float32, f'/{NS}/toio/battery_level', 10)
 
     def publish():
         msg = PoseStamped()
@@ -179,7 +179,7 @@ def test_get_data_uses_pose_topic_and_battery(ros_env):
         msg.pose.orientation.z = math.sin(0.25)
         msg.pose.orientation.w = math.cos(0.25)
         pose_pub.publish(msg)
-        battery_pub.publish(BatteryState(percentage=0.5))
+        battery_pub.publish(Float32(data=50.0))
 
     publish()
     assert wait_until(lambda: bridge.get_data() is not None)

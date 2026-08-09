@@ -73,6 +73,7 @@ def main(argv=sys.argv):
     robot_settings = toio_config.get('robots', {})
     update_period = 1.0 / toio_config.get(
         'robot_state_update_frequency', 10.0)
+    battery_full_level = toio_config.get('battery_full_level', 100.0)
     pose_timeout = toio_config.get('pose_timeout', 5.0)
 
     fleet_name = fleet_config.fleet_name
@@ -124,6 +125,7 @@ def main(argv=sys.argv):
             robot_name,
             settings.get('namespace', robot_name),
             map_name=settings.get('map', 'L1'),
+            battery_full_level=battery_full_level,
             pose_timeout=pose_timeout,
             tf_buffer=tf_buffer,
             base_frame=settings.get('base_frame'),

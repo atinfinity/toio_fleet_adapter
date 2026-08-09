@@ -51,6 +51,7 @@ rmf_fleet:
 # toio-specific settings (not part of the RMF schema)
 toio:
   robot_state_update_frequency: 10.0
+  battery_full_level: 100.0  # value of /toio/battery_level at full charge
   pose_timeout: 5.0          # [s] drop state updates when pose is older
   robots:
     toio1:
