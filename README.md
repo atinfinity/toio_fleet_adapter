@@ -65,10 +65,47 @@ toio_fleet_adapter/
 
 ## 設定
 
-`config/toio_fleet_config_a3.yaml` / `_a4.yaml`:
-`rmf_fleet:` セクションはEasyFullControlの標準スキーマ(footprint 0.023 m、
-linear 0.1 m/s など1/10スケール調整済み)。`toio:` セクションは本アダプタ固有
-(ロボット毎のnamespace、バッテリー満充電値、pose_timeout)。
+設定ファイルは `config/toio_fleet_config_a3.yaml`(A3マット用)と `_a4.yaml`(A4マット用)。
+`-c` で指定する。1つのYAMLに読み手の異なる2つのセクションが入っている。
+
+| セクション | 読み手 | 内容 |
+|---|---|---|
+| `rmf_fleet:` | Open-RMF(`FleetConfiguration.from_config_files()`) | EasyFullControlの標準スキーマ |
+| `toio:` | 本アダプタ(`fleet_adapter.py`) | RMF側からは無視される。toio固有の設定 |
+
+### `rmf_fleet:` — 1/10スケールへの調整
+
+toioは32mm角、A3マットは0.42 x 0.30 mとRMFの想定するメートルスケールの約1/10。
+幾何量をデフォルトのままにするとレーンへのマージや到達判定が成立しないため、
+以下を縮小してある。
+
+| キー | 値 | 意味 |
+|---|---|---|
+| `profile.footprint` | 0.023 | 32mm角キューブの外接半径 [m] |
+| `profile.vicinity` | 0.06 | 他機を回避し始める半径 [m] |
+| `limits.linear` | [0.1, 0.3] | 速度 [m/s] / 加速度 [m/s²] |
+| `max_merge_waypoint_distance` | 0.02 | この距離内なら頂点上とみなす [m] |
+| `max_merge_lane_distance` | 0.15 | この距離内ならレーン上とみなす [m] |
+| `min_lane_length` | 0.005 | これより短いレーンを無視する閾値 [m] |
+
+`battery_system` / `mechanical_system` も実機の値(3.7 V、0.13 Ah、61 g)に合わせてあり、
+`account_for_battery_drain: true` によりRMFのタスク計画で消費電力が考慮される。
+
+### `toio:` — 本アダプタ固有
+
+| キー | 既定値 | 意味 |
+|---|---|---|
+| `robot_state_update_frequency` | 10.0 | RMFへ状態を報告する周期 [Hz] |
+| `pose_timeout` | 5.0 | poseがこの秒数途絶したら状態報告を停止する(BLE切断対策)[s] |
+| `robots.<名前>.namespace` | ロボット名 | トピック/アクションの接頭辞(`/toio1/navigate_to_pose` など) |
+| `robots.<名前>.map` | `"L1"` | RMF側のマップ(階)名 |
+| `robots.<名前>.base_frame` | `<namespace>/center` | TFフォールバック時に参照するフレーム |
+
+`toio.robots:` のキーは `rmf_fleet.robots:` と同じロボット名にする(RMFが認識した名前で引くため)。
+ロボットを増やすときは両方のセクションに追記する。
+
+なお現状A3用とA4用でパラメータの実値に差はなく、冒頭コメントの対象マット記述だけが異なる。
+マットの切り替えは実質的に `-n` で渡すnavグラフで行う。
 
 ## 起動
 
