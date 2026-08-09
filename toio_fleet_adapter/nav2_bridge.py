@@ -20,7 +20,7 @@ direct ROS 2 connections:
 
   * ``/<ns>/navigate_to_pose``   Nav2 NavigateToPose action (commands)
   * ``/<ns>/toio/pose``          PoseStamped in the map frame (position)
-  * ``/<ns>/toio/battery_level`` Float32 battery level (state of charge)
+  * ``/<ns>/toio/battery_state`` BatteryState (``percentage`` 0.0-1.0 = SoC)
 
 When the pose topic is silent (e.g. Gazebo simulation, where the BLE
 node does not run), the position falls back to TF
@@ -38,7 +38,7 @@ from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 import rclpy.time
-from std_msgs.msg import Float32
+from sensor_msgs.msg import BatteryState
 from tf2_ros import TransformException
 
 # Nav goal terminal states as reported by get_nav_status()
@@ -65,7 +65,6 @@ class ToioNav2Bridge:
         robot_name,
         namespace,
         map_name='L1',
-        battery_full_level=100.0,
         pose_timeout=5.0,
         tf_buffer=None,
         base_frame=None,
@@ -74,7 +73,6 @@ class ToioNav2Bridge:
         self.robot_name = robot_name
         self.namespace = namespace.strip('/')
         self.map_name = map_name
-        self.battery_full_level = battery_full_level
         self.pose_timeout = pose_timeout
         self.tf_buffer = tf_buffer
         self.base_frame = base_frame or f'{self.namespace}/center'
@@ -97,7 +95,7 @@ class ToioNav2Bridge:
         self._pose_sub = node.create_subscription(
             PoseStamped, f'{prefix}/toio/pose', self._pose_cb, 10)
         self._battery_sub = node.create_subscription(
-            Float32, f'{prefix}/toio/battery_level', self._battery_cb, 10)
+            BatteryState, f'{prefix}/toio/battery_state', self._battery_cb, 10)
 
     # ------------------------------------------------------------------
     # State
@@ -114,7 +112,8 @@ class ToioNav2Bridge:
             self._pose_received_at = time.monotonic()
 
     def _battery_cb(self, msg):
-        soc = max(0.0, min(1.0, msg.data / self.battery_full_level))
+        # BatteryState.percentage is already normalized to 0.0-1.0
+        soc = max(0.0, min(1.0, msg.percentage))
         with self._lock:
             self._battery_soc = soc
 
