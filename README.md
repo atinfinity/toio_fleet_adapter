@@ -14,7 +14,7 @@ toio_fleet_adapter/
 
 - RMF→ロボット: 名前空間付き `NavigateToPose` アクション(`/toioN/navigate_to_pose`)
 - ロボット→RMF: `/toioN/toio/pose`(実機)または TF `map -> toioN/center`(シミュレーション
-  フォールバック)、`/toioN/toio/battery_level`(SoC正規化)
+  フォールバック)、`/toioN/toio/battery_state`(`percentage` 0.0-1.0 をSoCとして使用)
 - RMF座標系 = Nav2 map座標系(恒等変換)のため座標変換なし
   ([toio_rmf_maps](https://github.com/atinfinity/toio_rmf_maps) 参照)
 - BLE切断中(pose途絶)は状態報告を停止し、復帰後に再開
