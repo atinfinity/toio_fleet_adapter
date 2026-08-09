@@ -3,6 +3,49 @@
 toio Core Cube用のOpen-RMFフリートアダプタ(EasyFullControl API)。
 複数のtoioをRMFのタスク割当・交通調停の下で運用する。
 
+## 対応環境
+
+- Ubuntu 24.04
+- ROS 2 Jazzy(対応ディストリはJazzyのみ)
+- Open-RMF(`rmf_fleet_adapter_python` のEasyFullControl APIを使用)
+- Nav2(`NavigateToPose` アクション)
+
+## 関連パッケージとの関係
+
+本パッケージはRMFとNav2の間に立つ「フリートアダプタ」であり、地図資材・Nav2設定・
+ロボット本体は持たない。通常は [toio_rmf_bringup](https://github.com/atinfinity/toio_rmf_bringup)
+から一括起動される。
+
+```mermaid
+flowchart LR
+    RMF["Open-RMF コア<br/>rmf_traffic_ros2 / rmf_task_ros2<br/>(apt: ros-jazzy-*)"]
+    MAPS["toio_rmf_maps<br/>nav_graphs/0.yaml"]
+    FA["<b>toio_fleet_adapter</b><br/>EasyFullControl"]
+    NAV["toio_navigation<br/>Nav2"]
+    REAL["toio_ros2<br/>実機BLEブリッジ"]
+    SIM["toio_gazebo / toio_description<br/>シミュレーション"]
+    BRINGUP["toio_rmf_bringup<br/>一括起動"]
+
+    RMF <-->|"タスク割当・交通調停<br/>(EasyFullControl API)"| FA
+    MAPS -->|"navグラフ読込"| FA
+    FA -->|"/toioN/navigate_to_pose"| NAV
+    NAV -->|cmd_vel| REAL
+    NAV -->|cmd_vel| SIM
+    REAL -.->|"/toioN/toio/pose<br/>/toioN/toio/battery_state"| FA
+    SIM -.->|"TF map -> toioN/center"| FA
+    BRINGUP -.->|launch| FA
+    BRINGUP -.->|launch| NAV
+```
+
+| パッケージ | 入手方法 | 本パッケージとの関係 |
+|---|---|---|
+| Open-RMF一式 | apt (`ros-jazzy-rmf-dev` ほか) | EasyFullControl APIでタスク・交通調停を受ける |
+| [toio_rmf_maps](https://github.com/atinfinity/toio_rmf_maps) | ソース | navグラフ(`-n` 引数)を提供。RMF座標系=Nav2 map座標系の根拠 |
+| `toio_navigation` | ソース (`jazzy`) | `NavigateToPose` の相手。ロボット毎に名前空間付きで起動 |
+| `toio_ros2` | ソース (`jazzy`) | 実機。pose / battery_state の発行元(シミュレーション時は不要) |
+| `toio_gazebo` / `toio_description` | ソース | シミュレーション。poseはTFフォールバックで取得 |
+| [toio_rmf_bringup](https://github.com/atinfinity/toio_rmf_bringup) | ソース | 本アダプタを含む全体の一括起動 |
+
 ## 構成
 
 ```
@@ -22,10 +65,47 @@ toio_fleet_adapter/
 
 ## 設定
 
-`config/toio_fleet_config_a3.yaml` / `_a4.yaml`:
-`rmf_fleet:` セクションはEasyFullControlの標準スキーマ(footprint 0.023 m、
-linear 0.1 m/s など1/10スケール調整済み)。`toio:` セクションは本アダプタ固有
-(ロボット毎のnamespace、バッテリー満充電値、pose_timeout)。
+設定ファイルは `config/toio_fleet_config_a3.yaml`(A3マット用)と `_a4.yaml`(A4マット用)。
+`-c` で指定する。1つのYAMLに読み手の異なる2つのセクションが入っている。
+
+| セクション | 読み手 | 内容 |
+|---|---|---|
+| `rmf_fleet:` | Open-RMF(`FleetConfiguration.from_config_files()`) | EasyFullControlの標準スキーマ |
+| `toio:` | 本アダプタ(`fleet_adapter.py`) | RMF側からは無視される。toio固有の設定 |
+
+### `rmf_fleet:` — 1/10スケールへの調整
+
+toioは32mm角、A3マットは0.42 x 0.30 mとRMFの想定するメートルスケールの約1/10。
+幾何量をデフォルトのままにするとレーンへのマージや到達判定が成立しないため、
+以下を縮小してある。
+
+| キー | 値 | 意味 |
+|---|---|---|
+| `profile.footprint` | 0.023 | 32mm角キューブの外接半径 [m] |
+| `profile.vicinity` | 0.06 | 他機を回避し始める半径 [m] |
+| `limits.linear` | [0.1, 0.3] | 速度 [m/s] / 加速度 [m/s²] |
+| `max_merge_waypoint_distance` | 0.02 | この距離内なら頂点上とみなす [m] |
+| `max_merge_lane_distance` | 0.15 | この距離内ならレーン上とみなす [m] |
+| `min_lane_length` | 0.005 | これより短いレーンを無視する閾値 [m] |
+
+`battery_system` / `mechanical_system` も実機の値(3.7 V、0.13 Ah、61 g)に合わせてあり、
+`account_for_battery_drain: true` によりRMFのタスク計画で消費電力が考慮される。
+
+### `toio:` — 本アダプタ固有
+
+| キー | 既定値 | 意味 |
+|---|---|---|
+| `robot_state_update_frequency` | 10.0 | RMFへ状態を報告する周期 [Hz] |
+| `pose_timeout` | 5.0 | poseがこの秒数途絶したら状態報告を停止する(BLE切断対策)[s] |
+| `robots.<名前>.namespace` | ロボット名 | トピック/アクションの接頭辞(`/toio1/navigate_to_pose` など) |
+| `robots.<名前>.map` | `"L1"` | RMF側のマップ(階)名 |
+| `robots.<名前>.base_frame` | `<namespace>/center` | TFフォールバック時に参照するフレーム |
+
+`toio.robots:` のキーは `rmf_fleet.robots:` と同じロボット名にする(RMFが認識した名前で引くため)。
+ロボットを増やすときは両方のセクションに追記する。
+
+なお現状A3用とA4用でパラメータの実値に差はなく、冒頭コメントの対象マット記述だけが異なる。
+マットの切り替えは実質的に `-n` で渡すnavグラフで行う。
 
 ## 起動
 
