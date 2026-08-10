@@ -25,6 +25,7 @@ import threading
 import time
 
 from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import Twist
 from nav2_msgs.action import NavigateToPose
 import pytest
 import rclpy
@@ -104,6 +105,15 @@ def make_bridge(node, **kwargs):
     return ToioNav2Bridge(node, 'toio_test', NS, **kwargs)
 
 
+def pose_msg(x, y, yaw):
+    msg = PoseStamped()
+    msg.pose.position.x = x
+    msg.pose.position.y = y
+    msg.pose.orientation.z = math.sin(yaw / 2.0)
+    msg.pose.orientation.w = math.cos(yaw / 2.0)
+    return msg
+
+
 def test_navigate_success_updates_status(ros_env):
     node, _, server = ros_env
     bridge = make_bridge(node)
@@ -129,6 +139,143 @@ def test_navigate_abort_reports_failure(ros_env):
 
     assert bridge.navigate(1, [0.1, -0.1, 0.0]) is True
     assert wait_until(lambda: bridge.get_nav_status(1) == NAV_STATUS_FAILED)
+
+
+def collect_cmd_vel(helper):
+    """Subscribe to the escape cmd_vel stream and return the received list."""
+    received = []
+    helper.create_subscription(
+        Twist, f'/{NS}/cmd_vel', lambda msg: received.append(msg), 10)
+    return received
+
+
+def fail_until_escape(bridge, server, cmd_id_start=1):
+    """Drive enough failed goals to trip the escape threshold."""
+    server.behavior = 'abort'
+    for i in range(bridge.escape_after_failures):
+        cmd_id = cmd_id_start + i
+        assert bridge.navigate(cmd_id, [0.1, -0.1, 0.0]) is True
+        assert wait_until(
+            lambda: bridge.get_nav_status(cmd_id) == NAV_STATUS_FAILED)
+
+
+def test_escape_reverses_after_repeated_failures(ros_env):
+    node, helper, server = ros_env
+    bridge = make_bridge(node, escape_duration=0.5)
+    bridge._pose_cb(pose_msg(0.15, -0.10, 0.0))
+    received = collect_cmd_vel(helper)
+
+    fail_until_escape(bridge, server)
+
+    assert wait_until(lambda: len(received) > 0)
+    assert received[0].linear.x == pytest.approx(-bridge.escape_speed)
+    # The drive ends by itself and leaves the robot stopped
+    assert wait_until(lambda: not bridge.is_escaping(), timeout=3.0)
+    assert received[-1].linear.x == pytest.approx(0.0)
+
+
+def test_escape_waits_for_the_failure_threshold(ros_env):
+    node, helper, server = ros_env
+    bridge = make_bridge(node, escape_after_failures=2, escape_duration=0.5)
+    bridge._pose_cb(pose_msg(0.15, -0.10, 0.0))
+    received = collect_cmd_vel(helper)
+
+    server.behavior = 'abort'
+    assert bridge.navigate(1, [0.1, -0.1, 0.0]) is True
+    assert wait_until(lambda: bridge.get_nav_status(1) == NAV_STATUS_FAILED)
+
+    # One failure is not enough; a single abort is not necessarily a robot
+    # that is stuck
+    time.sleep(0.5)
+    assert received == []
+    assert not bridge.is_escaping()
+
+
+def test_escape_does_not_leave_the_mat(ros_env):
+    node, helper, server = ros_env
+    # Facing +x at the right-hand edge: reversing goes to x = 0.021, outside
+    bridge = make_bridge(
+        node, escape_duration=0.5, escape_bounds=[0.023, -0.177, 0.277, -0.023])
+    bridge._pose_cb(pose_msg(0.046, -0.10, 0.0))
+    received = collect_cmd_vel(helper)
+
+    fail_until_escape(bridge, server)
+
+    time.sleep(0.5)
+    assert received == []
+    assert not bridge.is_escaping()
+
+
+def test_escape_stops_without_a_fresh_pose(ros_env):
+    node, helper, server = ros_env
+    bridge = make_bridge(node, escape_duration=0.5)
+    received = collect_cmd_vel(helper)
+
+    # No pose was ever received, so where reversing ends up is unknown
+    fail_until_escape(bridge, server)
+
+    time.sleep(0.5)
+    assert received == []
+    assert not bridge.is_escaping()
+
+
+def test_escape_budget_is_capped_and_reset_by_success(ros_env):
+    node, _, server = ros_env
+    bridge = make_bridge(
+        node, escape_after_failures=1, escape_max_attempts=1,
+        escape_duration=0.2)
+    bridge._pose_cb(pose_msg(0.15, -0.10, 0.0))
+
+    server.behavior = 'abort'
+    assert bridge.navigate(1, [0.1, -0.1, 0.0]) is True
+    assert wait_until(lambda: bridge.get_nav_status(1) == NAV_STATUS_FAILED)
+    assert wait_until(lambda: bridge._escapes_done == 1)
+    assert wait_until(lambda: not bridge.is_escaping(), timeout=3.0)
+
+    # Budget spent: a further failure must not drive again
+    assert bridge.navigate(2, [0.1, -0.1, 0.0]) is True
+    assert wait_until(lambda: bridge.get_nav_status(2) == NAV_STATUS_FAILED)
+    time.sleep(0.4)
+    assert bridge._escapes_done == 1
+
+    # Reaching a goal means the robot is free again, so the budget comes back
+    server.behavior = 'succeed'
+    assert bridge.navigate(3, [0.1, -0.1, 0.0]) is True
+    assert wait_until(
+        lambda: bridge.get_nav_status(3) == NAV_STATUS_SUCCEEDED)
+    assert bridge._escapes_done == 0
+
+
+def test_navigate_defers_while_escaping(ros_env):
+    node, _, server = ros_env
+    bridge = make_bridge(node, escape_after_failures=1, escape_duration=1.0)
+    bridge._pose_cb(pose_msg(0.15, -0.10, 0.0))
+
+    server.behavior = 'abort'
+    assert bridge.navigate(1, [0.1, -0.1, 0.0]) is True
+    assert wait_until(lambda: bridge.is_escaping())
+
+    # The caller re-issues a failed goal right away. Accepting it here would
+    # cut the escape short and the robot would stay stuck.
+    assert bridge.navigate(2, [0.1, -0.1, 0.0]) is False
+    assert bridge.is_escaping()
+
+    server.behavior = 'succeed'
+    assert wait_until(lambda: not bridge.is_escaping(), timeout=3.0)
+    assert bridge.navigate(3, [0.1, -0.1, 0.0]) is True
+
+
+def test_stop_ends_an_escape_drive(ros_env):
+    node, _, server = ros_env
+    bridge = make_bridge(node, escape_after_failures=1, escape_duration=5.0)
+    bridge._pose_cb(pose_msg(0.15, -0.10, 0.0))
+
+    server.behavior = 'abort'
+    assert bridge.navigate(1, [0.1, -0.1, 0.0]) is True
+    assert wait_until(lambda: bridge.is_escaping())
+
+    bridge.stop(1)
+    assert not bridge.is_escaping()
 
 
 def test_new_command_supersedes_old_goal(ros_env):

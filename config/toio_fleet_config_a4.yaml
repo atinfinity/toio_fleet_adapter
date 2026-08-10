@@ -52,6 +52,18 @@ rmf_fleet:
 toio:
   robot_state_update_frequency: 10.0
   pose_timeout: 5.0          # [s] drop state updates when pose is older
+  # Reversing out of a peer robot's costmap footprint, which Nav2 cannot do
+  # on its own (the planner will not plan from an occupied start and the
+  # recovery behaviors refuse to move out of one). See toio_rmf_bringup#5.
+  escape:
+    after_failures: 2        # consecutive Nav2 goal failures before reversing
+    speed: 0.05              # [m/s]
+    duration: 2.0            # [s] -> about 0.058 m measured on hardware
+    max_attempts: 3          # per robot, reset once a goal succeeds again
+    # Play mat extent (toio_a4_map: x 0..0.30, y -0.20..0), inset by the
+    # cube's half diagonal so the escape never drives off the mat, where the
+    # cube loses its Position ID and a human has to put it back
+    bounds: [0.023, -0.177, 0.277, -0.023]
   robots:
     toio1:
       namespace: "toio1"

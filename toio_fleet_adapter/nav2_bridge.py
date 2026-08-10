@@ -35,6 +35,7 @@ import threading
 import time
 
 from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 import rclpy.time
@@ -68,6 +69,11 @@ class ToioNav2Bridge:
         pose_timeout=5.0,
         tf_buffer=None,
         base_frame=None,
+        escape_after_failures=2,
+        escape_speed=0.05,
+        escape_duration=2.0,
+        escape_max_attempts=3,
+        escape_bounds=None,
     ):
         self.node = node
         self.robot_name = robot_name
@@ -89,6 +95,17 @@ class ToioNav2Bridge:
         self._nav_status = {}
         self._nav_remaining_distance = None
 
+        # Escape driving (see _maybe_escape)
+        self.escape_after_failures = escape_after_failures
+        self.escape_speed = abs(escape_speed)
+        self.escape_duration = escape_duration
+        self.escape_max_attempts = escape_max_attempts
+        self.escape_bounds = escape_bounds
+        self._consecutive_failures = 0
+        self._escapes_done = 0
+        self._escape_timer = None
+        self._escape_ends_at = None
+
         prefix = f'/{self.namespace}' if self.namespace else ''
         self._nav_client = ActionClient(
             node, NavigateToPose, f'{prefix}/navigate_to_pose')
@@ -96,6 +113,8 @@ class ToioNav2Bridge:
             PoseStamped, f'{prefix}/toio/pose', self._pose_cb, 10)
         self._battery_sub = node.create_subscription(
             BatteryState, f'{prefix}/toio/battery_state', self._battery_cb, 10)
+        self._cmd_vel_pub = node.create_publisher(
+            Twist, f'{prefix}/cmd_vel', 10)
 
     # ------------------------------------------------------------------
     # State
@@ -167,6 +186,11 @@ class ToioNav2Bridge:
         Returns False when the action server is unavailable so that the
         caller can retry.
         """
+        # An escape drive owns cmd_vel until it finishes. The caller re-issues
+        # a failed goal immediately, so cancelling the escape here would abort
+        # it after a single cycle and the robot would never actually get out.
+        if self.is_escaping():
+            return False
         if not self._nav_client.wait_for_server(timeout_sec=1.0):
             return False
 
@@ -237,17 +261,124 @@ class ToioNav2Bridge:
                 return
             if status == GoalStatus.STATUS_SUCCEEDED:
                 self._nav_status[cmd_id] = NAV_STATUS_SUCCEEDED
+                # Moving again means the robot is no longer stuck, so the
+                # escape budget is available for the next time it is
+                self._consecutive_failures = 0
+                self._escapes_done = 0
+                failed = False
             elif status == GoalStatus.STATUS_CANCELED:
                 # Deliberate cancellation via stop(); leave status active so
                 # a stale result never reports completion
-                pass
+                failed = False
             else:
                 self._nav_status[cmd_id] = NAV_STATUS_FAILED
+                self._consecutive_failures += 1
+                failed = True
             self._goal_handle = None
+        if failed:
+            self._maybe_escape()
 
     def get_nav_status(self, cmd_id):
         with self._lock:
             return self._nav_status.get(cmd_id, NAV_STATUS_ACTIVE)
+
+    # ------------------------------------------------------------------
+    # Escape driving
+    # ------------------------------------------------------------------
+    def _maybe_escape(self):
+        """
+        Reverse briefly when Nav2 keeps failing from the current pose.
+
+        A robot that stops inside a peer's costmap footprint cannot be
+        rescued by Nav2 itself: the planner refuses to plan out of an
+        occupied start ("Failed to create plan with tolerance of ..."), and
+        the recovery behaviors refuse to move because their collision check
+        rejects the pose they are already standing in ("Collision Ahead -
+        Exiting DriveOnHeading"). Clearing the costmap does not help either,
+        since the peer is republished on peer_robots_costmap. Without this
+        the fleet adapter retries the same goal forever.
+
+        Driving cmd_vel directly is the one thing that gets out, because it
+        bypasses the collision checks that are blocking the escape. Reversing
+        is safe in the situation that causes this: the robot is nose-to-nose
+        with the peer it drove up to, so backwards is away from it.
+
+        Returns True when an escape was started.
+        """
+        with self._lock:
+            if self._escape_timer is not None:
+                return False
+            if self._consecutive_failures < self.escape_after_failures:
+                return False
+            if self._escapes_done >= self.escape_max_attempts:
+                return False
+            position = list(self._position) if self._position else None
+            fresh = (
+                self._pose_received_at is not None
+                and time.monotonic() - self._pose_received_at
+                <= self.pose_timeout)
+
+        # Without a fresh pose there is no way to tell where reversing would
+        # end up, and a cube driven off the play mat loses its Position ID
+        # and needs a human to put it back
+        if position is None or not fresh:
+            self.node.get_logger().warn(
+                f'[{self.robot_name}] not escaping: position unknown')
+            return False
+        if not self._escape_target_in_bounds(position):
+            self.node.get_logger().warn(
+                f'[{self.robot_name}] not escaping: reversing would leave '
+                f'the mat')
+            return False
+
+        with self._lock:
+            self._escapes_done += 1
+            self._consecutive_failures = 0
+            self._escape_ends_at = time.monotonic() + self.escape_duration
+            attempt = self._escapes_done
+        self.node.get_logger().warn(
+            f'[{self.robot_name}] Nav2 cannot plan from the current pose; '
+            f'reversing at {self.escape_speed} m/s for {self.escape_duration} '
+            f's to escape (attempt {attempt}/{self.escape_max_attempts})')
+        # toio_ros2 stops the motors when cmd_vel goes silent for 0.5 s, so
+        # the command has to be repeated for the whole escape
+        self._escape_timer = self.node.create_timer(0.1, self._escape_tick)
+        return True
+
+    def _escape_target_in_bounds(self, position):
+        """Check that reversing from `position` stays inside escape_bounds."""
+        if self.escape_bounds is None:
+            return True
+        x_min, y_min, x_max, y_max = self.escape_bounds
+        distance = self.escape_speed * self.escape_duration
+        x = position[0] - distance * math.cos(position[2])
+        y = position[1] - distance * math.sin(position[2])
+        return x_min <= x <= x_max and y_min <= y <= y_max
+
+    def _escape_tick(self):
+        with self._lock:
+            ends_at = self._escape_ends_at
+        if ends_at is not None and time.monotonic() < ends_at:
+            cmd = Twist()
+            cmd.linear.x = -self.escape_speed
+            self._cmd_vel_pub.publish(cmd)
+            return
+        self._cmd_vel_pub.publish(Twist())
+        self._cancel_escape()
+
+    def _cancel_escape(self):
+        with self._lock:
+            timer = self._escape_timer
+            self._escape_timer = None
+            self._escape_ends_at = None
+        if timer is not None:
+            timer.cancel()
+            self.node.destroy_timer(timer)
+
+    def is_escaping(self):
+        """Report whether an escape drive is in progress."""
+        with self._lock:
+            return self._escape_timer is not None
 
     def stop(self, cmd_id):
         """
@@ -256,6 +387,9 @@ class ToioNav2Bridge:
         toio_ros2 stops the motors on its own when cmd_vel goes silent for
         0.5 s, so cancelling the Nav2 goal is sufficient for a safe stop.
         """
+        # An escape drive is our own cmd_vel stream and would keep the robot
+        # moving through a stop, so it has to be ended explicitly
+        self._cancel_escape()
         with self._lock:
             if cmd_id != self._nav_cmd_id:
                 return True

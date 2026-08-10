@@ -74,6 +74,7 @@ def main(argv=sys.argv):
     update_period = 1.0 / toio_config.get(
         'robot_state_update_frequency', 10.0)
     pose_timeout = toio_config.get('pose_timeout', 5.0)
+    escape_config = toio_config.get('escape', {})
 
     fleet_name = fleet_config.fleet_name
     node = rclpy.node.Node(f'{fleet_name}_command_handle')
@@ -127,6 +128,11 @@ def main(argv=sys.argv):
             pose_timeout=pose_timeout,
             tf_buffer=tf_buffer,
             base_frame=settings.get('base_frame'),
+            escape_after_failures=escape_config.get('after_failures', 2),
+            escape_speed=escape_config.get('speed', 0.05),
+            escape_duration=escape_config.get('duration', 2.0),
+            escape_max_attempts=escape_config.get('max_attempts', 3),
+            escape_bounds=escape_config.get('bounds'),
         )
         robots[robot_name] = RobotAdapter(
             robot_name, robot_config, node, bridge, fleet_handle)
