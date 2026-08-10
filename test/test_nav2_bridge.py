@@ -181,8 +181,16 @@ def test_get_data_uses_pose_topic_and_battery(ros_env):
         pose_pub.publish(msg)
         battery_pub.publish(BatteryState(percentage=0.5))
 
-    publish()
-    assert wait_until(lambda: bridge.get_data() is not None)
+    def pose_and_battery_arrived():
+        # Republish on every attempt. get_data() turns non-None as soon as
+        # the pose arrives, so waiting on that alone can read the default
+        # battery level while the BatteryState is still in flight - or after
+        # it was dropped for being published before the subscription matched.
+        publish()
+        data = bridge.get_data()
+        return data is not None and data.battery_soc == pytest.approx(0.5)
+
+    assert wait_until(pose_and_battery_arrived)
 
     data = bridge.get_data()
     assert data.map == 'L1'
@@ -197,8 +205,13 @@ def test_get_data_goes_stale_without_updates(ros_env):
     bridge = make_bridge(node, pose_timeout=0.3)
 
     pose_pub = helper.create_publisher(PoseStamped, f'/{NS}/toio/pose', 10)
-    pose_pub.publish(PoseStamped())
-    assert wait_until(lambda: bridge.get_data() is not None)
+
+    def pose_arrived():
+        # A single publish can be dropped before the subscription matches
+        pose_pub.publish(PoseStamped())
+        return bridge.get_data() is not None
+
+    assert wait_until(pose_arrived)
 
     # Without a TF fallback the data must go stale after pose_timeout
     assert wait_until(lambda: bridge.get_data() is None, timeout=2.0)
