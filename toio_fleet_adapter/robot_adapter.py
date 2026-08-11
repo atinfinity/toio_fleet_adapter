@@ -14,6 +14,7 @@
 
 """RMF EasyFullControl robot adapter for a single toio cube."""
 
+from dataclasses import dataclass
 import threading
 
 import rmf_adapter.easy_full_control as rmf_easy
@@ -22,11 +23,29 @@ from .nav2_bridge import NAV_STATUS_FAILED
 from .nav2_bridge import NAV_STATUS_SUCCEEDED
 
 
+@dataclass
+class ActionSettings:
+    """How long an action holds the robot, and what it shows while it does."""
+
+    duration: float
+    color: tuple
+    sound_id: int
+
+
 class RobotAdapter:
     """Implements the EasyFullControl callbacks for one robot."""
 
+    # Feedback for the actions this fleet performs. A cube cannot carry
+    # anything, so these hold position and show what is happening instead.
+    DEFAULT_ACTIONS = {
+        'delivery_pickup': ActionSettings(
+            duration=3.0, color=(0.0, 1.0, 0.0), sound_id=6),
+        'delivery_dropoff': ActionSettings(
+            duration=3.0, color=(0.0, 0.0, 1.0), sound_id=7),
+    }
+
     def __init__(self, name, configuration, node, bridge, fleet_handle,
-                 wait_for_action_notice=False):
+                 wait_for_action_notice=False, action_settings=None):
         self.name = name
         self.configuration = configuration
         self.node = node
@@ -45,6 +64,12 @@ class RobotAdapter:
         # action_execution_notice.
         self.wait_for_action_notice = wait_for_action_notice
         self.action_execution = None
+        self.action_settings = action_settings or dict(self.DEFAULT_ACTIONS)
+        self.action_handlers = {
+            category: self.run_timed_action
+            for category in self.action_settings
+        }
+        self._action_timer = None
 
     def make_callbacks(self):
         return rmf_easy.RobotCallbacks(
@@ -74,6 +99,11 @@ class RobotAdapter:
             args=(self.cmd_id, destination.position, destination.speed_limit))
 
     def stop(self, activity):
+        # An action in progress is an execution too, and its timer would
+        # otherwise finish it after the stop
+        if self.action_execution is not None:
+            self._cancel_action_timer()
+            self.action_execution = None
         if self.execution is not None:
             if self.execution.identifier.is_same(activity):
                 self.execution = None
@@ -82,7 +112,11 @@ class RobotAdapter:
                     cmd=self.bridge.stop, args=(self.cmd_id,))
 
     def execute_action(self, category, description, execution):
-        # No custom actions yet (future: LED, chime, spin demos).
+        handler = self.action_handlers.get(category)
+        if handler is not None:
+            handler(category, execution)
+            return
+
         if not self.wait_for_action_notice:
             self.node.get_logger().warn(
                 f'[{self.name}] execute_action [{category}] is not '
@@ -93,6 +127,42 @@ class RobotAdapter:
             f'[{self.name}] execute_action [{category}]; waiting for an '
             'action_execution_notice to finish it')
         self.action_execution = execution
+
+    def run_timed_action(self, category, execution):
+        """
+        Hold the robot at the waypoint for a while, with feedback.
+
+        A toio cube has no gripper, so a pickup or dropoff cannot actually
+        move a payload. Standing still for a moment with the indicator lit
+        and a chime is the honest stand-in: the task progresses, and a
+        bystander can see which robot is doing what.
+        """
+        settings = self.action_settings[category]
+        self.node.get_logger().info(
+            f'[{self.name}] {category}: holding for '
+            f'{settings.duration}s')
+
+        self.bridge.show_action_feedback(
+            settings.color, settings.duration, settings.sound_id)
+
+        self.action_execution = execution
+        # A timer rather than a sleep: this runs on the executor thread that
+        # also serves the robot's subscriptions, so blocking it would stop
+        # the position updates RMF needs while the action is in progress
+        self._action_timer = self.node.create_timer(
+            settings.duration, lambda: self._finish_timed_action(category))
+
+    def _finish_timed_action(self, category):
+        self._cancel_action_timer()
+        if self.finish_action():
+            self.node.get_logger().info(f'[{self.name}] {category} done')
+
+    def _cancel_action_timer(self):
+        timer = self._action_timer
+        self._action_timer = None
+        if timer is not None:
+            timer.cancel()
+            self.node.destroy_timer(timer)
 
     def finish_action(self):
         """Complete the action this robot is running, if any."""

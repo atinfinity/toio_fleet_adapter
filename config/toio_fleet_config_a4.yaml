@@ -35,8 +35,11 @@ rmf_fleet:
   publish_fleet_state: 10.0
   task_capabilities:
     loop: true
-    delivery: false
+    delivery: true
     clean: false
+  # A cube cannot carry anything, so these hold position with the indicator
+  # lit and a chime instead of moving a payload (toio_fleet_adapter#2)
+  actions: ["delivery_pickup", "delivery_dropoff"]
   finishing_request: "charge"
   # Small-scale tuning: RMF defaults assume meter-scale environments
   max_merge_waypoint_distance: 0.02
@@ -58,6 +61,17 @@ rmf_fleet:
 toio:
   robot_state_update_frequency: 10.0
   pose_timeout: 5.0          # [s] drop state updates when pose is older
+  # Per-action hold time and feedback. color is r/g/b in 0.0-1.0 and sound is
+  # a toio sound effect id (see toio_ros2).
+  actions:
+    delivery_pickup:
+      duration: 3.0
+      color: [0.0, 1.0, 0.0]
+      sound: 6
+    delivery_dropoff:
+      duration: 3.0
+      color: [0.0, 0.0, 1.0]
+      sound: 7
   # Reversing out of a peer robot's costmap footprint, which Nav2 cannot do
   # on its own (the planner will not plan from an occupied start and the
   # recovery behaviors refuse to move out of one). See toio_rmf_bringup#5.
