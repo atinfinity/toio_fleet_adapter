@@ -40,7 +40,13 @@ rmf_fleet:
   finishing_request: "charge"
   # Small-scale tuning: RMF defaults assume meter-scale environments
   max_merge_waypoint_distance: 0.02
-  max_merge_lane_distance: 0.15
+  # Measured (simulation on both mats, hardware on A4): a robot following a
+  # lane stays within a few mm of it, but one parked short of an occupied
+  # waypoint sits about 0.05 m off, and that position still has to resolve
+  # onto the graph - so that is the floor. The ceiling is the gap from a
+  # waypoint to the nearest lane it is not on: 0.074 m on A4, 0.060 m on A3.
+  # 0.15 was above both, and above every lane length on A4 (0.108 m).
+  max_merge_lane_distance: 0.06
   min_lane_length: 0.005
   robots:
     toio1:
