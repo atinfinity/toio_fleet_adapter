@@ -25,6 +25,7 @@ import threading
 import time
 
 from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import TransformStamped
 from geometry_msgs.msg import Twist
 from nav2_msgs.action import NavigateToPose
 import pytest
@@ -220,6 +221,37 @@ def test_escape_stops_without_a_fresh_pose(ros_env):
     time.sleep(0.5)
     assert received == []
     assert not bridge.is_escaping()
+
+
+class FakeTfBuffer:
+    """Minimal TF source: the map -> base_frame transform used in simulation."""
+
+    def __init__(self, x, y, yaw):
+        self.transform = TransformStamped()
+        self.transform.transform.translation.x = x
+        self.transform.transform.translation.y = y
+        self.transform.transform.rotation.z = math.sin(yaw / 2.0)
+        self.transform.transform.rotation.w = math.cos(yaw / 2.0)
+
+    def lookup_transform(self, target, source, time):
+        return self.transform
+
+
+def test_escape_works_off_the_tf_fallback(ros_env):
+    node, helper, server = ros_env
+    # Simulation publishes no toio/pose at all: the position comes from TF,
+    # and checking the pose topic alone would skip every escape
+    bridge = make_bridge(
+        node, escape_after_failures=1, escape_duration=0.5,
+        tf_buffer=FakeTfBuffer(0.15, -0.10, 0.0))
+    received = collect_cmd_vel(helper)
+
+    server.behavior = 'abort'
+    assert bridge.navigate(1, [0.1, -0.1, 0.0]) is True
+    assert wait_until(lambda: bridge.get_nav_status(1) == NAV_STATUS_FAILED)
+
+    assert wait_until(lambda: len(received) > 0)
+    assert received[0].linear.x == pytest.approx(-bridge.escape_speed)
 
 
 def test_escape_budget_is_capped_and_reset_by_success(ros_env):

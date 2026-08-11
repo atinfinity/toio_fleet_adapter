@@ -25,7 +25,8 @@ from .nav2_bridge import NAV_STATUS_SUCCEEDED
 class RobotAdapter:
     """Implements the EasyFullControl callbacks for one robot."""
 
-    def __init__(self, name, configuration, node, bridge, fleet_handle):
+    def __init__(self, name, configuration, node, bridge, fleet_handle,
+                 wait_for_action_notice=False):
         self.name = name
         self.configuration = configuration
         self.node = node
@@ -37,6 +38,13 @@ class RobotAdapter:
         self.cmd_id = 0
         self.issue_cmd_thread = None
         self.cancel_cmd_event = threading.Event()
+        # This fleet declares no performable actions, so an action that is
+        # requested anyway has nothing to run and finishes immediately -
+        # otherwise the task would stall with no way to complete it. Set this
+        # when something external drives the action and reports back on
+        # action_execution_notice.
+        self.wait_for_action_notice = wait_for_action_notice
+        self.action_execution = None
 
     def make_callbacks(self):
         return rmf_easy.RobotCallbacks(
@@ -75,11 +83,26 @@ class RobotAdapter:
 
     def execute_action(self, category, description, execution):
         # No custom actions yet (future: LED, chime, spin demos).
-        # Finish immediately so tasks do not stall.
-        self.node.get_logger().warn(
-            f'[{self.name}] execute_action [{category}] is not implemented; '
-            'finishing immediately')
+        if not self.wait_for_action_notice:
+            self.node.get_logger().warn(
+                f'[{self.name}] execute_action [{category}] is not '
+                'implemented; finishing immediately')
+            execution.finished()
+            return
+        self.node.get_logger().info(
+            f'[{self.name}] execute_action [{category}]; waiting for an '
+            'action_execution_notice to finish it')
+        self.action_execution = execution
+
+    def finish_action(self):
+        """Complete the action this robot is running, if any."""
+        execution = self.action_execution
+        if execution is None:
+            return False
+        self.action_execution = None
         execution.finished()
+        self.node.get_logger().info(f'[{self.name}] action finished')
+        return True
 
     # ------------------------------------------------------------------
     # Update loop
