@@ -275,9 +275,13 @@ class RobotAdapter:
             # Simulation, or hardware running a toio_ros2 without the dock
             # action. Completing here rather than retrying: the robot has
             # arrived, and attempt_cmd_until_success would never give up.
+            # Throttled to the bridge's probe interval: on the A4 loop the
+            # chargers are on the ring, so a fleet running without the dock
+            # action passes through one every few commands
             self.node.get_logger().warn(
                 f'[{self.name}] no dock action server; completing on the '
-                'Nav2 result alone')
+                'Nav2 result alone',
+                throttle_duration_sec=self.bridge.DOCK_PROBE_INTERVAL)
             self.dock_phase = None
             return False
 
