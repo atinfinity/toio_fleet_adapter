@@ -312,16 +312,15 @@ class ToioNav2Bridge:
                 return False
             if self._escapes_done >= self.escape_max_attempts:
                 return False
-            position = list(self._position) if self._position else None
-            fresh = (
-                self._pose_received_at is not None
-                and time.monotonic() - self._pose_received_at
-                <= self.pose_timeout)
+        # Same source as the state reported to RMF, so this also works off
+        # the TF fallback (simulation, where nothing publishes toio/pose)
+        data = self.get_data()
+        position = data.position if data is not None else None
 
-        # Without a fresh pose there is no way to tell where reversing would
+        # Without a known pose there is no way to tell where reversing would
         # end up, and a cube driven off the play mat loses its Position ID
         # and needs a human to put it back
-        if position is None or not fresh:
+        if position is None:
             self.node.get_logger().warn(
                 f'[{self.robot_name}] not escaping: position unknown')
             return False

@@ -40,6 +40,7 @@ import yaml
 
 from .nav2_bridge import ToioNav2Bridge
 from .robot_adapter import RobotAdapter
+from .ros_connections import FleetRosInterfaces
 
 
 def main(argv=sys.argv):
@@ -135,7 +136,14 @@ def main(argv=sys.argv):
             escape_bounds=escape_config.get('bounds'),
         )
         robots[robot_name] = RobotAdapter(
-            robot_name, robot_config, node, bridge, fleet_handle)
+            robot_name, robot_config, node, bridge, fleet_handle,
+            wait_for_action_notice=toio_config.get(
+                'wait_for_action_notice', False))
+
+    # Lane closure / speed limit / action notice interfaces. Held so the
+    # subscriptions outlive this scope.
+    fleet_ros = FleetRosInterfaces(node, fleet_handle, robots)
+    fleet_ros  # Avoid unused variable warning
 
     def update_loop():
         while rclpy.ok():
