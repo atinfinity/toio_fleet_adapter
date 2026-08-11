@@ -41,6 +41,10 @@ from toio_fleet_adapter.nav2_bridge import NAV_STATUS_SUCCEEDED
 from toio_fleet_adapter.nav2_bridge import ToioNav2Bridge
 
 NS = 'toio_test'
+# A dock server from an earlier test stays discoverable for a while after
+# its context is shut down, so the "no server" cases use a name that never
+# had one rather than racing against DDS
+NS_NO_DOCK = 'toio_test_no_dock'
 
 
 class MockNavServer:
@@ -73,6 +77,40 @@ class MockNavServer:
         return NavigateToPose.Result()
 
 
+class MockDockServer:
+    """Stand-in for toio_ros2's dock_to_pose action server."""
+
+    def __init__(self, node):
+        self.behavior = 'succeed'
+        self.hold_event = threading.Event()
+        self.goals = []
+        self.cancelled = False
+        self._server = ActionServer(
+            node,
+            NavigateToPose,
+            f'/{NS}/dock_to_pose',
+            execute_callback=self._execute,
+            cancel_callback=self._cancel,
+        )
+
+    def _cancel(self, goal):
+        self.cancelled = True
+        return CancelResponse.ACCEPT
+
+    def _execute(self, goal_handle):
+        self.goals.append(goal_handle.request)
+        if self.behavior == 'hold':
+            while not self.hold_event.wait(0.05):
+                if goal_handle.is_cancel_requested:
+                    goal_handle.canceled()
+                    return NavigateToPose.Result()
+        if self.behavior == 'abort':
+            goal_handle.abort()
+        else:
+            goal_handle.succeed()
+        return NavigateToPose.Result()
+
+
 @pytest.fixture()
 def ros_env():
     rclpy.init()
@@ -93,6 +131,15 @@ def ros_env():
     spin_thread.join(timeout=2.0)
 
 
+@pytest.fixture()
+def dock_server(ros_env):
+    """Opt-in dock server, so the no-server path stays testable."""
+    _, helper, _ = ros_env
+    server = MockDockServer(helper)
+    yield server
+    server.hold_event.set()
+
+
 def wait_until(predicate, timeout=5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -102,8 +149,8 @@ def wait_until(predicate, timeout=5.0):
     return False
 
 
-def make_bridge(node, **kwargs):
-    return ToioNav2Bridge(node, 'toio_test', NS, **kwargs)
+def make_bridge(node, namespace=NS, **kwargs):
+    return ToioNav2Bridge(node, 'toio_test', namespace, **kwargs)
 
 
 def pose_msg(x, y, yaw):
@@ -343,6 +390,125 @@ def test_stop_cancels_active_goal(ros_env):
     # The cancelled goal must stay incomplete (never succeeded)
     time.sleep(0.5)
     assert bridge.get_nav_status(1) == NAV_STATUS_ACTIVE
+
+
+# --------------------------------------------------------------------------
+# Docking (toio_fleet_adapter#3)
+# --------------------------------------------------------------------------
+def test_has_dock_server_reports_presence(ros_env, dock_server):
+    node, _, _ = ros_env
+    bridge = make_bridge(node)
+    assert wait_until(bridge.has_dock_server)
+
+
+def test_has_dock_server_reports_absence(ros_env):
+    node, _, _ = ros_env
+    bridge = make_bridge(node, NS_NO_DOCK, dock_server_timeout=0.2)
+    assert bridge.has_dock_server() is False
+
+
+def test_has_dock_server_caches_a_negative_probe(ros_env):
+    node, _, _ = ros_env
+    bridge = make_bridge(node, NS_NO_DOCK, dock_server_timeout=1.0)
+    assert bridge.has_dock_server() is False
+
+    # a simulation run docks often, and each probe would otherwise block
+    # the update thread for the whole timeout
+    started = time.monotonic()
+    assert bridge.has_dock_server() is False
+    assert time.monotonic() - started < 0.2
+
+
+def test_dock_success_updates_status(ros_env, dock_server):
+    node, _, _ = ros_env
+    bridge = make_bridge(node)
+    dock_server.behavior = 'succeed'
+    assert wait_until(bridge.has_dock_server)
+
+    assert bridge.dock(1, [0.05, -0.10, 2.7611]) is True
+    assert wait_until(
+        lambda: bridge.get_dock_status(1) == NAV_STATUS_SUCCEEDED)
+
+    goal = dock_server.goals[0]
+    assert goal.pose.header.frame_id == 'map'
+    assert goal.pose.pose.position.x == pytest.approx(0.05)
+    assert goal.pose.pose.position.y == pytest.approx(-0.10)
+    yaw = 2.0 * math.atan2(
+        goal.pose.pose.orientation.z, goal.pose.pose.orientation.w)
+    assert yaw == pytest.approx(2.7611)
+
+
+def test_dock_abort_reports_failure(ros_env, dock_server):
+    node, _, _ = ros_env
+    bridge = make_bridge(node)
+    dock_server.behavior = 'abort'
+    assert wait_until(bridge.has_dock_server)
+
+    assert bridge.dock(1, [0.05, -0.10, 0.0]) is True
+    assert wait_until(lambda: bridge.get_dock_status(1) == NAV_STATUS_FAILED)
+
+
+def test_dock_without_a_server_fails_fast(ros_env):
+    node, _, _ = ros_env
+    bridge = make_bridge(node, NS_NO_DOCK)
+
+    # True rather than False: the caller's retry loop never gives up, and
+    # the robot has already arrived, so this is a failed refinement
+    started = time.monotonic()
+    assert bridge.dock(1, [0.05, -0.10, 0.0]) is True
+    assert time.monotonic() - started < 1.0
+    assert bridge.get_dock_status(1) == NAV_STATUS_FAILED
+
+
+def test_stop_cancels_an_active_dock(ros_env, dock_server):
+    node, _, _ = ros_env
+    bridge = make_bridge(node)
+    dock_server.behavior = 'hold'
+    assert wait_until(bridge.has_dock_server)
+
+    assert bridge.dock(1, [0.05, -0.10, 0.0]) is True
+    assert wait_until(lambda: len(dock_server.goals) == 1)
+
+    assert bridge.stop(1) is True
+    # only the dock cancel stops a target motion: it runs inside the cube,
+    # where cmd_vel going silent does not reach it
+    assert wait_until(lambda: dock_server.cancelled)
+    time.sleep(0.5)
+    assert bridge.get_dock_status(1) == NAV_STATUS_ACTIVE
+
+
+def test_dock_failure_does_not_trigger_an_escape(ros_env, dock_server):
+    node, helper, _ = ros_env
+    bridge = make_bridge(node)
+    received = collect_cmd_vel(helper)
+    dock_server.behavior = 'abort'
+    assert wait_until(bridge.has_dock_server)
+
+    for cmd_id in range(1, bridge.escape_after_failures + 2):
+        assert bridge.dock(cmd_id, [0.05, -0.10, 0.0]) is True
+        assert wait_until(
+            lambda: bridge.get_dock_status(cmd_id) == NAV_STATUS_FAILED)
+
+    # the escape drive is for a robot Nav2 cannot plan out of; reversing off
+    # a charger because the cube lost its Position ID would only make it worse
+    time.sleep(0.5)
+    assert received == []
+
+
+def test_dock_failure_leaves_the_nav_status_alone(ros_env, dock_server):
+    node, _, server = ros_env
+    bridge = make_bridge(node)
+    server.behavior = 'succeed'
+    dock_server.behavior = 'abort'
+    assert wait_until(bridge.has_dock_server)
+
+    assert bridge.navigate(1, [0.05, -0.10, 0.0]) is True
+    assert wait_until(
+        lambda: bridge.get_nav_status(1) == NAV_STATUS_SUCCEEDED)
+    assert bridge.dock(1, [0.05, -0.10, 0.0]) is True
+    assert wait_until(lambda: bridge.get_dock_status(1) == NAV_STATUS_FAILED)
+
+    assert bridge.get_nav_status(1) == NAV_STATUS_SUCCEEDED
 
 
 def test_get_data_uses_pose_topic_and_battery(ros_env):

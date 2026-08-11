@@ -19,6 +19,7 @@ Replaces the REST-based RobotClientAPI of rmf_demos_fleet_adapter with
 direct ROS 2 connections:
 
   * ``/<ns>/navigate_to_pose``   Nav2 NavigateToPose action (commands)
+  * ``/<ns>/dock_to_pose``       toio_ros2 NavigateToPose action (docking)
   * ``/<ns>/toio/pose``          PoseStamped in the map frame (position)
   * ``/<ns>/toio/battery_state`` BatteryState (``percentage`` 0.0-1.0 = SoC)
 
@@ -62,6 +63,11 @@ class RobotUpdateData:
 class ToioNav2Bridge:
     """Command and state bridge for a single toio cube."""
 
+    # How long a failed probe for the dock action server is remembered. A
+    # fleet running without it (simulation) would otherwise pay a blocking
+    # wait on the update thread every time it docks.
+    DOCK_PROBE_INTERVAL = 30.0  # seconds
+
     def __init__(
         self,
         node,
@@ -76,6 +82,7 @@ class ToioNav2Bridge:
         escape_duration=2.0,
         escape_max_attempts=3,
         escape_bounds=None,
+        dock_server_timeout=1.0,
     ):
         self.node = node
         self.robot_name = robot_name
@@ -97,6 +104,14 @@ class ToioNav2Bridge:
         self._nav_status = {}
         self._nav_remaining_distance = None
 
+        # Docking (see dock()), tracked separately from the Nav2 goal so one
+        # RMF command can run both in sequence under the same cmd_id
+        self.dock_server_timeout = dock_server_timeout
+        self._dock_goal_handle = None
+        self._dock_cmd_id = None
+        self._dock_status = {}
+        self._dock_server_missing_since = None
+
         # Escape driving (see _maybe_escape)
         self.escape_after_failures = escape_after_failures
         self.escape_speed = abs(escape_speed)
@@ -111,6 +126,10 @@ class ToioNav2Bridge:
         prefix = f'/{self.namespace}' if self.namespace else ''
         self._nav_client = ActionClient(
             node, NavigateToPose, f'{prefix}/navigate_to_pose')
+        # Same action type, different server: toio_ros2 exposes the cube's
+        # built-in target motion here for the final precise positioning
+        self._dock_client = ActionClient(
+            node, NavigateToPose, f'{prefix}/dock_to_pose')
         self._pose_sub = node.create_subscription(
             PoseStamped, f'{prefix}/toio/pose', self._pose_cb, 10)
         self._battery_sub = node.create_subscription(
@@ -201,13 +220,7 @@ class ToioNav2Bridge:
         if not self._nav_client.wait_for_server(timeout_sec=1.0):
             return False
 
-        goal = NavigateToPose.Goal()
-        goal.pose.header.frame_id = 'map'
-        goal.pose.header.stamp = self.node.get_clock().now().to_msg()
-        goal.pose.pose.position.x = float(position[0])
-        goal.pose.pose.position.y = float(position[1])
-        goal.pose.pose.orientation.z = math.sin(position[2] / 2.0)
-        goal.pose.pose.orientation.w = math.cos(position[2] / 2.0)
+        goal = self._make_goal(position)
 
         with self._lock:
             self._nav_cmd_id = cmd_id
@@ -221,6 +234,16 @@ class ToioNav2Bridge:
         send_future.add_done_callback(
             lambda f: self._goal_response_cb(cmd_id, f))
         return True
+
+    def _make_goal(self, position):
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = 'map'
+        goal.pose.header.stamp = self.node.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(position[0])
+        goal.pose.pose.position.y = float(position[1])
+        goal.pose.pose.orientation.z = math.sin(position[2] / 2.0)
+        goal.pose.pose.orientation.w = math.cos(position[2] / 2.0)
+        return goal
 
     def _feedback_cb(self, cmd_id, msg):
         with self._lock:
@@ -288,6 +311,102 @@ class ToioNav2Bridge:
     def get_nav_status(self, cmd_id):
         with self._lock:
             return self._nav_status.get(cmd_id, NAV_STATUS_ACTIVE)
+
+    # ------------------------------------------------------------------
+    # Docking
+    # ------------------------------------------------------------------
+    def has_dock_server(self):
+        """Report whether the dock action server is up, with a bounded wait."""
+        if self._dock_client.server_is_ready():
+            with self._lock:
+                self._dock_server_missing_since = None
+            return True
+        with self._lock:
+            since = self._dock_server_missing_since
+        if since is not None and \
+                time.monotonic() - since < self.DOCK_PROBE_INTERVAL:
+            return False
+        ready = self._dock_client.wait_for_server(
+            timeout_sec=self.dock_server_timeout)
+        with self._lock:
+            self._dock_server_missing_since = \
+                None if ready else time.monotonic()
+        return ready
+
+    def dock(self, cmd_id, position):
+        """
+        Send a dock goal for the final precise positioning.
+
+        Always returns True, unlike navigate(): a dock refines a destination
+        the robot has already reached, so an unavailable server is reported
+        as a failed dock rather than asking the caller to retry - and the
+        caller's retry loop would never give up.
+        """
+        if not self._dock_client.server_is_ready():
+            self.node.get_logger().warn(
+                f'[{self.robot_name}] dock server went away before the goal '
+                f'could be sent (cmd_id {cmd_id})')
+            with self._lock:
+                self._dock_status[cmd_id] = NAV_STATUS_FAILED
+            return True
+
+        with self._lock:
+            self._dock_cmd_id = cmd_id
+            self._dock_status[cmd_id] = NAV_STATUS_ACTIVE
+            self._dock_goal_handle = None
+
+        send_future = self._dock_client.send_goal_async(
+            self._make_goal(position))
+        send_future.add_done_callback(
+            lambda f: self._dock_response_cb(cmd_id, f))
+        return True
+
+    def get_dock_status(self, cmd_id):
+        with self._lock:
+            return self._dock_status.get(cmd_id, NAV_STATUS_ACTIVE)
+
+    def _dock_response_cb(self, cmd_id, future):
+        goal_handle = future.result()
+        with self._lock:
+            stale = cmd_id != self._dock_cmd_id
+        if goal_handle is None or not goal_handle.accepted:
+            if not stale:
+                # The cube is disconnected or already docking; the caller
+                # completes on the Nav2 result instead
+                self.node.get_logger().warn(
+                    f'[{self.robot_name}] dock goal rejected '
+                    f'(cmd_id {cmd_id})')
+                with self._lock:
+                    self._dock_status[cmd_id] = NAV_STATUS_FAILED
+            return
+        if stale:
+            goal_handle.cancel_goal_async()
+            return
+        with self._lock:
+            self._dock_goal_handle = goal_handle
+        result_future = goal_handle.get_result_async()
+        result_future.add_done_callback(
+            lambda f: self._dock_result_cb(cmd_id, f))
+
+    def _dock_result_cb(self, cmd_id, future):
+        from action_msgs.msg import GoalStatus
+        status = future.result().status
+        with self._lock:
+            if cmd_id != self._dock_cmd_id:
+                return
+            if status == GoalStatus.STATUS_SUCCEEDED:
+                self._dock_status[cmd_id] = NAV_STATUS_SUCCEEDED
+            elif status == GoalStatus.STATUS_CANCELED:
+                # Deliberate cancellation via stop(); leave the status active
+                # so a stale result never reports completion
+                pass
+            else:
+                self._dock_status[cmd_id] = NAV_STATUS_FAILED
+            self._dock_goal_handle = None
+        # Deliberately no _maybe_escape() here. The escape drive exists for
+        # a robot Nav2 cannot plan out of; a dock fails because the cube lost
+        # its Position ID or ran out of time, and reversing off a charger
+        # would only make that worse.
 
     # ------------------------------------------------------------------
     # Escape driving
@@ -400,7 +519,7 @@ class ToioNav2Bridge:
 
     def stop(self, cmd_id):
         """
-        Cancel the Nav2 goal for cmd_id.
+        Cancel the Nav2 and dock goals for cmd_id.
 
         toio_ros2 stops the motors on its own when cmd_vel goes silent for
         0.5 s, so cancelling the Nav2 goal is sufficient for a safe stop.
@@ -408,6 +527,14 @@ class ToioNav2Bridge:
         # An escape drive is our own cmd_vel stream and would keep the robot
         # moving through a stop, so it has to be ended explicitly
         self._cancel_escape()
+        with self._lock:
+            dock_handle = self._dock_goal_handle \
+                if cmd_id == self._dock_cmd_id else None
+        if dock_handle is not None:
+            # Cancelling the Nav2 goal is not enough during a dock: the
+            # target motion runs inside the cube, where cmd_vel going silent
+            # does not reach it. Only the dock cancel stops it.
+            dock_handle.cancel_goal_async()
         with self._lock:
             if cmd_id != self._nav_cmd_id:
                 return True

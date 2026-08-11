@@ -77,6 +77,7 @@ def main(argv=sys.argv):
         'robot_state_update_frequency', 10.0)
     pose_timeout = toio_config.get('pose_timeout', 5.0)
     escape_config = toio_config.get('escape', {})
+    dock_config = toio_config.get('dock', {})
     action_settings = {
         category: ActionSettings(
             duration=float(cfg.get('duration', 3.0)),
@@ -118,6 +119,13 @@ def main(argv=sys.argv):
     fleet_config.server_uri = server_uri
 
     fleet_handle = adapter.add_easy_fleet(fleet_config)
+    # Returns None on a graph RMF will not accept. A dock_name appearing on
+    # more than one lane is the usual cause and is otherwise only visible as
+    # an AttributeError several steps later.
+    assert fleet_handle is not None, (
+        'add_easy_fleet() failed; see the fleet adapter log for the reason. '
+        'A duplicate dock_name in the nav graph is the usual cause - each '
+        'dock name must appear on exactly one lane')
 
     # TF fallback for the robot positions (used in simulation, where the
     # BLE node that publishes /toio/pose is not running)
@@ -126,6 +134,19 @@ def main(argv=sys.argv):
     tf_listener  # Avoid unused variable warning
 
     robots = {}
+
+    def peer_positions_of(name):
+        """Positions of the other robots, None for any whose pose is stale."""
+        def positions():
+            out = []
+            for peer_name, peer in robots.items():
+                if peer_name == name:
+                    continue
+                data = peer.bridge.get_data()
+                out.append(data.position if data is not None else None)
+            return out
+        return positions
+
     for robot_name in fleet_config.known_robots:
         robot_config = fleet_config.get_known_robot_configuration(robot_name)
         settings = robot_settings.get(robot_name, {})
@@ -142,12 +163,20 @@ def main(argv=sys.argv):
             escape_duration=escape_config.get('duration', 2.0),
             escape_max_attempts=escape_config.get('max_attempts', 3),
             escape_bounds=escape_config.get('bounds'),
+            dock_server_timeout=dock_config.get('server_timeout', 1.0),
         )
         robots[robot_name] = RobotAdapter(
             robot_name, robot_config, node, bridge, fleet_handle,
             wait_for_action_notice=toio_config.get(
                 'wait_for_action_notice', False),
-            action_settings=action_settings)
+            action_settings=action_settings,
+            dock_enabled=dock_config.get('enabled', True),
+            dock_override_schedule=dock_config.get(
+                'override_schedule', False),
+            dock_hold=float(dock_config.get('hold', 10.0)),
+            dock_peer_clearance=float(
+                dock_config.get('peer_clearance', 0.05)),
+            peer_positions=peer_positions_of(robot_name))
 
     # Lane closure / speed limit / action notice interfaces. Held so the
     # subscriptions outlive this scope.

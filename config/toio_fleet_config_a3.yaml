@@ -84,6 +84,18 @@ toio:
     # cube's half diagonal so the escape never drives off the mat, where the
     # cube loses its Position ID and a human has to put it back
     bounds: [0.023, -0.277, 0.397, -0.023]
+  # No vertex in the A3 nav graph carries a dock_name, so destination.dock is
+  # always None here and this switch only makes that explicit. A3's lanes are
+  # bidirectional, and the generator would put the same dock_name on both
+  # directions of both approaches to a charger; add_easy_fleet rejects a
+  # graph whose dock names repeat and the adapter would not start at all.
+  # See toio_rmf_maps docs/maps.md. A4 is the mat with docking.
+  dock:
+    enabled: false
+    server_timeout: 1.0      # [s] bounded wait for /<ns>/dock_to_pose
+    override_schedule: false
+    hold: 10.0               # [s] how long that reservation lasts
+    peer_clearance: 0.05     # [m] skip the precise phase if a peer is nearer
   robots:
     toio1:
       namespace: "toio1"
