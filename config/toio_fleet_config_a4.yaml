@@ -4,7 +4,7 @@
 # FleetConfiguration.from_config_files() schema. The toio section is
 # ignored by RMF and holds toio-specific settings read by fleet_adapter.py.
 #
-# Scale note: toio cubes are 0.032 m square and the A3 mat is only
+# Scale note: toio cubes are 0.032 m square and the A4 mat is only
 # 0.30 x 0.20 m, roughly 1/10 of what RMF defaults assume. All geometry
 # related values (footprint, merge distances, lane lengths) are scaled
 # down accordingly (see ADR-3 of the project design notes).

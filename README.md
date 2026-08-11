@@ -50,9 +50,10 @@ flowchart LR
 
 ```
 toio_fleet_adapter/
-├── fleet_adapter.py   # main: FleetConfiguration読込 → add_easy_fleet → 状態更新ループ(10Hz)
-├── robot_adapter.py   # EasyFullControlコールバック(navigate/stop/execute_action)
-└── nav2_bridge.py     # ロボット毎のNav2接続層(rmf_demosのREST層を置換)
+├── fleet_adapter.py     # main: FleetConfiguration読込 → add_easy_fleet → 状態更新ループ(10Hz)
+├── robot_adapter.py     # EasyFullControlコールバック(navigate/stop/execute_action)
+├── nav2_bridge.py       # ロボット毎のNav2接続層(rmf_demosのREST層を置換)+ 後退脱出
+└── ros_connections.py   # フリート共通ROSインタフェース(レーン閉鎖・速度制限・action notice)
 ```
 
 - RMF→ロボット: 名前空間付き `NavigateToPose` アクション(`/toioN/navigate_to_pose`)。
@@ -63,6 +64,12 @@ toio_fleet_adapter/
   ([toio_rmf_maps](https://github.com/atinfinity/toio_rmf_maps) 参照)
 - BLE切断中(pose途絶)は状態報告を停止し、復帰後に再開
 - Nav2ゴール失敗時は新しいcmd_idで自動リトライ(古い結果の誤完了を世代IDで防止)
+- Nav2が連続失敗する場合(他機のコストマップ内で停止しプランナが経路を引けない等)は
+  cmd_vel直接発行で短く後退して脱出する(`escape` 設定。マット外へ出ない範囲でのみ実行)
+- `delivery_pickup` / `delivery_dropoff` はキューブが搬送できないため、LED点灯+チャイムで
+  その場保持するタイムドアクションとして実装(`actions` 設定)
+- レーン閉鎖(`lane_closure_requests`)・速度制限(`speed_limit_requests`)・
+  `action_execution_notice` を rmf_fleet_msgs トピックで受け付ける(ros_connections.py)
 
 ## 設定
 
@@ -86,7 +93,7 @@ toioは32mm角、A3マットは0.42 x 0.30 mとRMFの想定するメートルス
 | `profile.vicinity` | 0.06 | 他機を回避し始める半径 [m] |
 | `limits.linear` | [0.1, 0.3] | 速度 [m/s] / 加速度 [m/s²] |
 | `max_merge_waypoint_distance` | 0.02 | この距離内なら頂点上とみなす [m] |
-| `max_merge_lane_distance` | 0.15 | この距離内ならレーン上とみなす [m] |
+| `max_merge_lane_distance` | 0.06 | この距離内ならレーン上とみなす [m](実測に基づく。下限・上限の根拠はconfigのコメント参照) |
 | `min_lane_length` | 0.005 | これより短いレーンを無視する閾値 [m] |
 
 `battery_system` / `mechanical_system` も実機の値(3.7 V、0.13 Ah、61 g)に合わせてあり、
@@ -106,13 +113,22 @@ toioは32mm角、A3マットは0.42 x 0.30 mとRMFの想定するメートルス
 | `dock.hold` | 10.0 | その予約の保持時間 [s](`override_schedule: true` のときのみ) |
 | `dock.peer_clearance` | 0.05 | dock姿勢からこの距離以内に他機が居る(または位置不明の機がある)ならフェーズ2をスキップする [m] |
 | `robots.<名前>.base_frame` | `<namespace>/center` | TFフォールバック時に参照するフレーム |
+| `actions.<カテゴリ>.duration` | 3.0 | タイムドアクションの保持時間 [s] |
+| `actions.<カテゴリ>.color` | 緑 | 保持中に点灯するLED色(r/g/b 各0.0-1.0) |
+| `actions.<カテゴリ>.sound` | 6 | 保持開始時に鳴らす効果音ID(toio_ros2参照) |
+| `wait_for_action_notice` | `false` | 未知のアクションを即完了せず、`action_execution_notice` での完了通知を待つ |
+| `escape.after_failures` | 2 | 後退脱出を始めるNav2連続失敗回数 |
+| `escape.speed` | 0.05 | 後退速度 [m/s] |
+| `escape.duration` | 2.0 | 後退時間 [s](実機実測で約0.058 m) |
+| `escape.max_attempts` | 3 | ロボット毎の脱出回数上限(ゴール成功でリセット) |
+| `escape.bounds` | なし | 後退後の位置がこの範囲 `[x_min, y_min, x_max, y_max]` を出るなら脱出しない(マット外逸走防止。マット毎に設定) |
 
 `toio.robots:` のキーは `rmf_fleet.robots:` と同じロボット名にする(RMFが認識した名前で引くため)。
 ロボットを増やすときは両方のセクションに追記する。
 
-なお現状A3用とA4用でパラメータの実値に差はほぼ無く、冒頭コメントの対象マット記述と
-`dock.enabled`(A4のみ`true`)だけが異なる。マットの切り替えは実質的に `-n` で渡す
-navグラフで行う。
+なお現状A3用とA4用で異なるのは、冒頭コメントの対象マット記述、`dock.enabled`
+(A4のみ`true`)、`escape.bounds`(マット寸法依存)の3点のみ。マットの切り替えは
+実質的に `-n` で渡すnavグラフで行う。
 
 ### ドック(A4のみ)
 
@@ -153,4 +169,4 @@ ros2 run toio_fleet_adapter fleet_adapter \
 colcon test --packages-select toio_fleet_adapter
 ```
 
-モックのNav2/dockアクションサーバを使った単体テスト53本 + flake8/pep257。
+モックのNav2/dockアクションサーバを使った単体テスト56本 + flake8/pep257。
