@@ -45,6 +45,27 @@ def make_destination(position=(0.1, -0.1, 0.0)):
     return destination
 
 
+def make_dock_destination(position=(0.05, -0.1, 2.7611), name='charger_1'):
+    destination = make_destination(position)
+    destination.dock = name
+    return destination
+
+
+def start_dock(adapter, bridge, destination=None, has_server=True):
+    """Run a docking command up to the end of the Nav2 approach."""
+    bridge.navigate.return_value = True
+    bridge.dock.return_value = True
+    bridge.has_dock_server.return_value = has_server
+    bridge.get_nav_status.return_value = NAV_STATUS_SUCCEEDED
+    execution = MagicMock()
+
+    adapter.navigate(destination or make_dock_destination(), execution)
+    wait_for_cmd_thread(adapter)
+    adapter.update(MagicMock())
+    wait_for_cmd_thread(adapter)
+    return execution
+
+
 def wait_for_cmd_thread(adapter, timeout=2.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -144,6 +165,170 @@ def test_stop_cancels_only_matching_activity():
     wait_for_cmd_thread(adapter)
     assert adapter.execution is None
     bridge.stop.assert_called_once_with(2)
+
+
+# --------------------------------------------------------------------------
+# Docking (toio_fleet_adapter#3)
+# --------------------------------------------------------------------------
+def test_dock_destination_runs_the_nav2_approach_first():
+    adapter, bridge = make_adapter()
+    bridge.navigate.return_value = True
+    destination = make_dock_destination()
+
+    adapter.navigate(destination, MagicMock())
+    wait_for_cmd_thread(adapter)
+
+    # RMF hands us the dock lane's exit waypoint, so phase one is the same
+    # Nav2 goal a plain destination would get
+    bridge.navigate.assert_called_once_with(1, [0.05, -0.1, 2.7611], None)
+    bridge.dock.assert_not_called()
+    assert adapter.dock_phase == 'approach'
+
+
+def test_dock_starts_when_the_approach_succeeds():
+    adapter, bridge = make_adapter()
+
+    execution = start_dock(adapter, bridge)
+
+    bridge.dock.assert_called_once_with(1, [0.05, -0.1, 2.7611])
+    execution.finished.assert_not_called()
+    assert adapter.dock_phase == 'docking'
+
+
+def test_dock_completion_finishes_the_execution():
+    adapter, bridge = make_adapter()
+    execution = start_dock(adapter, bridge)
+    bridge.get_dock_status.return_value = NAV_STATUS_SUCCEEDED
+
+    adapter.update(MagicMock())
+
+    execution.finished.assert_called_once()
+    assert adapter.execution is None
+    assert adapter.dock_phase is None
+
+
+def test_dock_failure_still_finishes_the_execution():
+    adapter, bridge = make_adapter()
+    execution = start_dock(adapter, bridge)
+    bridge.get_dock_status.return_value = NAV_STATUS_FAILED
+
+    adapter.update(MagicMock())
+    wait_for_cmd_thread(adapter)
+
+    # the approach already put the robot on the waypoint, so a lost
+    # refinement must not strand the task or be retried
+    execution.finished.assert_called_once()
+    assert bridge.dock.call_count == 1
+
+
+def test_dock_falls_back_to_nav2_without_a_server():
+    adapter, bridge = make_adapter()
+
+    execution = start_dock(adapter, bridge, has_server=False)
+
+    # this is the simulation path: no dock server, so the Nav2 arrival is
+    # the whole command - and never the retry loop, which would not give up
+    bridge.dock.assert_not_called()
+    execution.finished.assert_called_once()
+    assert bridge.navigate.call_count == 1
+    assert adapter.dock_phase is None
+
+
+def test_docking_ignores_a_stale_nav_status():
+    adapter, bridge = make_adapter()
+    start_dock(adapter, bridge)
+    bridge.get_nav_status.reset_mock()
+    bridge.get_nav_status.return_value = NAV_STATUS_FAILED
+    bridge.get_dock_status.return_value = NAV_STATUS_ACTIVE
+
+    adapter.update(MagicMock())
+    wait_for_cmd_thread(adapter)
+
+    # a late Nav2 failure must not re-issue the goal and drive the cube off
+    # the pose it is settling onto
+    bridge.get_nav_status.assert_not_called()
+    assert bridge.navigate.call_count == 1
+
+
+def test_dock_does_not_override_the_schedule_by_default():
+    adapter, bridge = make_adapter()
+
+    execution = start_dock(adapter, bridge)
+
+    execution.override_schedule.assert_not_called()
+
+
+def test_dock_overrides_the_schedule_when_configured():
+    bridge = MagicMock()
+    bridge.get_data.return_value = MagicMock(position=[0.06, -0.1, 2.7])
+    adapter = RobotAdapter(
+        'toio1', MagicMock(), MagicMock(), bridge, MagicMock(),
+        dock_override_schedule=True, dock_hold=10.0)
+    adapter.update_handle = MagicMock()
+
+    execution = start_dock(adapter, bridge)
+
+    execution.override_schedule.assert_called_once_with(
+        'L1', [[0.06, -0.1, 2.7], [0.05, -0.1, 2.7611]], 10.0)
+    stubbornness = execution.override_schedule.return_value
+    stubbornness.release.assert_not_called()
+
+    bridge.get_dock_status.return_value = NAV_STATUS_SUCCEEDED
+    adapter.update(MagicMock())
+
+    # the reservation has to go once the command is over, or peers keep
+    # planning around a pose nobody is using
+    stubbornness.release.assert_called_once()
+
+
+def test_stop_during_dock_cancels_and_releases():
+    bridge = MagicMock()
+    bridge.get_data.return_value = MagicMock(position=[0.06, -0.1, 2.7])
+    adapter = RobotAdapter(
+        'toio1', MagicMock(), MagicMock(), bridge, MagicMock(),
+        dock_override_schedule=True)
+    adapter.update_handle = MagicMock()
+    bridge.stop.return_value = True
+    execution = start_dock(adapter, bridge)
+    execution.identifier.is_same.return_value = True
+
+    adapter.stop(MagicMock())
+    wait_for_cmd_thread(adapter)
+
+    bridge.stop.assert_called_once_with(1)
+    execution.override_schedule.return_value.release.assert_called_once()
+    assert adapter.dock_phase is None
+    assert adapter.execution is None
+
+
+def test_dock_disabled_by_config_uses_plain_nav2():
+    bridge = MagicMock()
+    adapter = RobotAdapter(
+        'toio1', MagicMock(), MagicMock(), bridge, MagicMock(),
+        dock_enabled=False)
+    adapter.update_handle = MagicMock()
+
+    execution = start_dock(adapter, bridge)
+
+    assert adapter.dock_phase is None
+    bridge.dock.assert_not_called()
+    bridge.has_dock_server.assert_not_called()
+    execution.finished.assert_called_once()
+
+
+def test_plain_destination_never_docks():
+    adapter, bridge = make_adapter()
+    bridge.navigate.return_value = True
+    bridge.get_nav_status.return_value = NAV_STATUS_SUCCEEDED
+    execution = MagicMock()
+
+    adapter.navigate(make_destination(), execution)
+    wait_for_cmd_thread(adapter)
+    adapter.update(MagicMock())
+
+    bridge.has_dock_server.assert_not_called()
+    bridge.dock.assert_not_called()
+    execution.finished.assert_called_once()
 
 
 def test_execute_action_finishes_immediately():

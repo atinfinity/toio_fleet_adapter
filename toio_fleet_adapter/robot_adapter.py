@@ -22,6 +22,13 @@ import rmf_adapter.easy_full_control as rmf_easy
 from .nav2_bridge import NAV_STATUS_FAILED
 from .nav2_bridge import NAV_STATUS_SUCCEEDED
 
+# Phases of a docking command. RMF has no separate dock callback: a lane
+# with a Dock event arrives at navigate() with destination.dock set, and the
+# whole lane traversal is ours to split into a Nav2 approach and the cube's
+# own precise positioning.
+DOCK_PHASE_APPROACH = 'approach'
+DOCK_PHASE_DOCKING = 'docking'
+
 
 @dataclass
 class ActionSettings:
@@ -45,7 +52,9 @@ class RobotAdapter:
     }
 
     def __init__(self, name, configuration, node, bridge, fleet_handle,
-                 wait_for_action_notice=False, action_settings=None):
+                 wait_for_action_notice=False, action_settings=None,
+                 dock_enabled=True, dock_override_schedule=False,
+                 dock_hold=10.0):
         self.name = name
         self.configuration = configuration
         self.node = node
@@ -57,6 +66,14 @@ class RobotAdapter:
         self.cmd_id = 0
         self.issue_cmd_thread = None
         self.cancel_cmd_event = threading.Event()
+        # Docking. dock_phase and dock_stubbornness are written from the RMF
+        # worker thread (navigate/stop) and read from the update loop, the
+        # same way self.execution and self.destination already are.
+        self.dock_enabled = dock_enabled
+        self.dock_override_schedule = dock_override_schedule
+        self.dock_hold = dock_hold
+        self.dock_phase = None
+        self.dock_stubbornness = None
         # This fleet declares no performable actions, so an action that is
         # requested anyway has nothing to run and finishes immediately -
         # otherwise the task would stall with no way to complete it. Set this
@@ -87,13 +104,22 @@ class RobotAdapter:
         self.cmd_id += 1
         self.execution = execution
         self.destination = destination
+        # `dock` is a read-only property on the binding, not a method
+        dock_name = destination.dock if self.dock_enabled else None
+        self.dock_phase = DOCK_PHASE_APPROACH if dock_name else None
+        # Defensive: a command superseded without a stop() would otherwise
+        # leave peers planning around a reservation nobody is using
+        self._release_dock_stubbornness()
         self.node.get_logger().info(
             f'Commanding [{self.name}] to navigate to '
             f'{destination.position} on map [{destination.map}]: '
-            f'cmd_id {self.cmd_id}')
+            f'cmd_id {self.cmd_id}'
+            + (f' (dock [{dock_name}])' if dock_name else ''))
 
         # RMF and Nav2 share the same map frame, so the destination
-        # position is forwarded unchanged
+        # position is forwarded unchanged. For a dock this is phase one:
+        # RMF hands us the dock lane's exit waypoint, so the approach is the
+        # same Nav2 goal either way.
         self.attempt_cmd_until_success(
             cmd=self.bridge.navigate,
             args=(self.cmd_id, destination.position, destination.speed_limit))
@@ -108,6 +134,9 @@ class RobotAdapter:
             if self.execution.identifier.is_same(activity):
                 self.execution = None
                 self.destination = None
+                # Released before the cancel: the dock is over either way
+                self._release_dock_stubbornness()
+                self.dock_phase = None
                 self.attempt_cmd_until_success(
                     cmd=self.bridge.stop, args=(self.cmd_id,))
 
@@ -180,36 +209,112 @@ class RobotAdapter:
     def update(self, state):
         activity_identifier = None
         if self.execution is not None:
-            status = self.bridge.get_nav_status(self.cmd_id)
-            if status == NAV_STATUS_SUCCEEDED:
-                self.execution.finished()
-                self.execution = None
-                self.destination = None
-            elif status == NAV_STATUS_FAILED:
-                # Nav2 aborted or rejected the goal: re-issue it so a
-                # transient failure does not strand the task
-                self.node.get_logger().warn(
-                    f'[{self.name}] Nav2 goal failed for cmd_id '
-                    f'{self.cmd_id}; retrying')
-                self.cmd_id += 1
-                self.attempt_cmd_until_success(
-                    cmd=self.bridge.navigate,
-                    args=(
-                        self.cmd_id,
-                        self.destination.position,
-                        self.destination.speed_limit,
-                    ))
-                activity_identifier = self.execution.identifier
+            if self.dock_phase == DOCK_PHASE_DOCKING:
+                activity_identifier = self._update_docking()
             else:
-                remaining = self.bridge.get_remaining_distance()
-                if remaining is not None:
-                    self.node.get_logger().debug(
-                        f'[{self.name}] cmd_id {self.cmd_id}: '
-                        f'{remaining:.3f} m remaining',
-                        throttle_duration_sec=2.0)
-                activity_identifier = self.execution.identifier
+                activity_identifier = self._update_navigating()
 
         self.update_handle.update(state, activity_identifier)
+
+    def _update_navigating(self):
+        status = self.bridge.get_nav_status(self.cmd_id)
+        if status == NAV_STATUS_SUCCEEDED:
+            if self.dock_phase == DOCK_PHASE_APPROACH and self._start_docking():
+                return self.execution.identifier
+            self._finish_execution()
+            return None
+        if status == NAV_STATUS_FAILED:
+            # Nav2 aborted or rejected the goal: re-issue it so a
+            # transient failure does not strand the task
+            self.node.get_logger().warn(
+                f'[{self.name}] Nav2 goal failed for cmd_id '
+                f'{self.cmd_id}; retrying')
+            self.cmd_id += 1
+            self.attempt_cmd_until_success(
+                cmd=self.bridge.navigate,
+                args=(
+                    self.cmd_id,
+                    self.destination.position,
+                    self.destination.speed_limit,
+                ))
+            return self.execution.identifier
+        remaining = self.bridge.get_remaining_distance()
+        if remaining is not None:
+            self.node.get_logger().debug(
+                f'[{self.name}] cmd_id {self.cmd_id}: '
+                f'{remaining:.3f} m remaining',
+                throttle_duration_sec=2.0)
+        return self.execution.identifier
+
+    def _update_docking(self):
+        # The Nav2 status is deliberately not consulted here. It still reads
+        # SUCCEEDED from the approach, and a late failure (a cancel result
+        # racing in) would re-issue the Nav2 goal and drive the cube away
+        # from the pose it is in the middle of settling onto.
+        status = self.bridge.get_dock_status(self.cmd_id)
+        if status == NAV_STATUS_SUCCEEDED:
+            self.node.get_logger().info(
+                f'[{self.name}] dock complete for cmd_id {self.cmd_id}')
+            self._finish_execution()
+            return None
+        if status == NAV_STATUS_FAILED:
+            # Not retried, and not failed to RMF: the approach already put
+            # the robot on the waypoint, so this is a lost refinement rather
+            # than a lost command. Stranding the task would be worse than
+            # arriving with the Nav2 tolerance.
+            self.node.get_logger().warn(
+                f'[{self.name}] dock failed for cmd_id {self.cmd_id}; '
+                'completing on the Nav2 result alone')
+            self._finish_execution()
+            return None
+        return self.execution.identifier
+
+    def _start_docking(self):
+        """Begin the precise positioning phase; False if it is unavailable."""
+        if not self.bridge.has_dock_server():
+            # Simulation, or hardware running a toio_ros2 without the dock
+            # action. Completing here rather than retrying: the robot has
+            # arrived, and attempt_cmd_until_success would never give up.
+            self.node.get_logger().warn(
+                f'[{self.name}] no dock action server; completing on the '
+                'Nav2 result alone')
+            self.dock_phase = None
+            return False
+
+        if self.dock_override_schedule:
+            # The cube's built-in motion follows a path RMF did not plan.
+            # Publishing it keeps a peer from planning through the dock pose
+            # while the robot settles onto it, at the cost of one replan per
+            # dock - hence the config switch.
+            data = self.bridge.get_data()
+            path = [list(self.destination.position)]
+            if data is not None:
+                path.insert(0, list(data.position))
+            self.dock_stubbornness = self.execution.override_schedule(
+                self.destination.map, path, self.dock_hold)
+
+        self.dock_phase = DOCK_PHASE_DOCKING
+        self.node.get_logger().info(
+            f'[{self.name}] approach done; docking at '
+            f'{self.destination.position}')
+        self.attempt_cmd_until_success(
+            cmd=self.bridge.dock,
+            args=(self.cmd_id, self.destination.position))
+        return True
+
+    def _release_dock_stubbornness(self):
+        handle = self.dock_stubbornness
+        self.dock_stubbornness = None
+        if handle is not None:
+            handle.release()
+
+    def _finish_execution(self):
+        self._release_dock_stubbornness()
+        self.dock_phase = None
+        execution = self.execution
+        self.execution = None
+        self.destination = None
+        execution.finished()
 
     # ------------------------------------------------------------------
     # Helpers (same pattern as rmf_demos_fleet_adapter)

@@ -55,7 +55,8 @@ toio_fleet_adapter/
 └── nav2_bridge.py     # ロボット毎のNav2接続層(rmf_demosのREST層を置換)
 ```
 
-- RMF→ロボット: 名前空間付き `NavigateToPose` アクション(`/toioN/navigate_to_pose`)
+- RMF→ロボット: 名前空間付き `NavigateToPose` アクション(`/toioN/navigate_to_pose`)。
+  ドック時のみ、到着後に `/toioN/dock_to_pose`(toio_ros2)で精密停車する
 - ロボット→RMF: `/toioN/toio/pose`(実機)または TF `map -> toioN/center`(シミュレーション
   フォールバック)、`/toioN/toio/battery_state`(`percentage` 0.0-1.0 をSoCとして使用)
 - RMF座標系 = Nav2 map座標系(恒等変換)のため座標変換なし
@@ -99,13 +100,35 @@ toioは32mm角、A3マットは0.42 x 0.30 mとRMFの想定するメートルス
 | `pose_timeout` | 5.0 | poseがこの秒数途絶したら状態報告を停止する(BLE切断対策)[s] |
 | `robots.<名前>.namespace` | ロボット名 | トピック/アクションの接頭辞(`/toio1/navigate_to_pose` など) |
 | `robots.<名前>.map` | `"L1"` | RMF側のマップ(階)名 |
+| `dock.enabled` | `true` | dock付きdestinationを2フェーズで処理する。`false` なら通常のNav2ゴール扱い |
+| `dock.server_timeout` | 1.0 | `/toioN/dock_to_pose` を待つ上限 [s]。不在の判定は30秒キャッシュされる |
+| `dock.override_schedule` | `false` | ドック中の姿勢をRMFスケジュールに予約する。他機の割り込みは防げるが、コマンド完了ごとにreplanを誘発する |
+| `dock.hold` | 10.0 | その予約の保持時間 [s](`override_schedule: true` のときのみ) |
 | `robots.<名前>.base_frame` | `<namespace>/center` | TFフォールバック時に参照するフレーム |
 
 `toio.robots:` のキーは `rmf_fleet.robots:` と同じロボット名にする(RMFが認識した名前で引くため)。
 ロボットを増やすときは両方のセクションに追記する。
 
-なお現状A3用とA4用でパラメータの実値に差はなく、冒頭コメントの対象マット記述だけが異なる。
-マットの切り替えは実質的に `-n` で渡すnavグラフで行う。
+なお現状A3用とA4用でパラメータの実値に差はほぼ無く、冒頭コメントの対象マット記述と
+`dock.enabled`(A4のみ`true`)だけが異なる。マットの切り替えは実質的に `-n` で渡す
+navグラフで行う。
+
+### ドック(A4のみ)
+
+Open-RMFに独立したdockコールバックは無い。navグラフのレーンにDockイベントがあると、
+**同じnavigateコールバック**が `destination.dock` 付きで呼ばれ、そのレーンの走行全体が
+アダプタの担当になる。本アダプタはこれを2フェーズに分ける。
+
+1. Nav2 の `NavigateToPose` で目的地(=dockレーンの終点waypoint、姿勢はレーンの向き)まで走る
+2. 到着後、`/toioN/dock_to_pose` でキューブ内蔵のPosition IDターゲット走行に精密停車させる
+
+`/toioN/dock_to_pose` が居ない環境(Gazebo、または旧いtoio_ros2)ではフェーズ1の到達を
+もって完了とする。フェーズ2の失敗も同様で、ロボットは既にwaypointに着いているため
+タスクは失敗させない。
+
+dockが設定されているのは **A4のみ**。A3は双方向レーンのため同じdock名が2本のレーンに
+付いてしまい、`add_easy_fleet` がフリートの追加自体を拒否する
+([toio_rmf_maps](https://github.com/atinfinity/toio_rmf_maps) の `docs/maps.md` 参照)。
 
 ## 起動
 
@@ -123,4 +146,4 @@ ros2 run toio_fleet_adapter fleet_adapter \
 colcon test --packages-select toio_fleet_adapter
 ```
 
-モックNav2アクションサーバを使った単体テスト13本 + flake8/pep257。
+モックのNav2/dockアクションサーバを使った単体テスト53本 + flake8/pep257。

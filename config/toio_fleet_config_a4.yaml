@@ -84,6 +84,22 @@ toio:
     # cube's half diagonal so the escape never drives off the mat, where the
     # cube loses its Position ID and a human has to put it back
     bounds: [0.023, -0.177, 0.277, -0.023]
+  # Precise stopping at a charger. RMF turns a lane whose exit vertex has a
+  # dock_name into a Dock event and routes it through the same navigate
+  # callback with destination.dock set (toio_fleet_adapter#3), so this only
+  # runs on the two lanes entering charger_1 / charger_2. Phase one is the
+  # ordinary Nav2 approach; phase two asks toio_ros2 for the cube's built-in
+  # target motion over /<ns>/dock_to_pose. Without that server (simulation)
+  # the command completes on the Nav2 result alone.
+  dock:
+    enabled: true            # false: treat a dock destination as a plain goal
+    server_timeout: 1.0      # [s] bounded wait for /<ns>/dock_to_pose
+    # Reserving the dock pose keeps a peer from planning through it, but
+    # override_schedule forces a replan once the command finishes, and on the
+    # A4 loop the chargers are on the ring so docks are frequent. Off until
+    # a peer is actually seen driving through a docking robot.
+    override_schedule: false
+    hold: 10.0               # [s] how long that reservation lasts
   robots:
     toio1:
       namespace: "toio1"
