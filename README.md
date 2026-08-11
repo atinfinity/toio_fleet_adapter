@@ -1,5 +1,7 @@
 # toio_fleet_adapter
 
+[![colcon-test](https://github.com/atinfinity/toio_fleet_adapter/actions/workflows/colcon-test.yml/badge.svg)](https://github.com/atinfinity/toio_fleet_adapter/actions/workflows/colcon-test.yml)
+
 toio Core Cube用のOpen-RMFフリートアダプタ(EasyFullControl API)。
 複数のtoioをRMFのタスク割当・交通調停の下で運用する。
 
