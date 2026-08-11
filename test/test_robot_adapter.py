@@ -151,3 +151,90 @@ def test_execute_action_finishes_immediately():
     execution = MagicMock()
     adapter.execute_action('teleop', {}, execution)
     execution.finished.assert_called_once()
+
+
+def run_action(adapter, category='delivery_pickup'):
+    """Invoke the action callback and return the execution handle."""
+    execution = MagicMock()
+    adapter.execute_action(category, MagicMock(), execution)
+    return execution
+
+
+def fire_action_timer(adapter):
+    """Run what the node's timer would have run."""
+    callback = adapter.node.create_timer.call_args[0][1]
+    callback()
+
+
+def test_pickup_holds_the_robot_instead_of_finishing_at_once(adapter_env=None):
+    adapter, bridge = make_adapter()
+
+    execution = run_action(adapter, 'delivery_pickup')
+
+    # a cube has no gripper, but the task still has to take some time
+    execution.finished.assert_not_called()
+    assert adapter.action_execution is execution
+    duration = adapter.node.create_timer.call_args[0][0]
+    assert duration == RobotAdapter.DEFAULT_ACTIONS['delivery_pickup'].duration
+
+
+def test_pickup_finishes_when_the_hold_elapses():
+    adapter, _ = make_adapter()
+    execution = run_action(adapter, 'delivery_pickup')
+
+    fire_action_timer(adapter)
+
+    execution.finished.assert_called_once()
+    assert adapter.action_execution is None
+
+
+def test_pickup_and_dropoff_show_different_feedback():
+    adapter, bridge = make_adapter()
+
+    run_action(adapter, 'delivery_pickup')
+    pickup = bridge.show_action_feedback.call_args[0]
+    run_action(adapter, 'delivery_dropoff')
+    dropoff = bridge.show_action_feedback.call_args[0]
+
+    assert pickup[0] != dropoff[0], 'the two actions should look different'
+    assert pickup[2] != dropoff[2], 'and sound different'
+    # the light is timed to the hold, so nothing has to turn it off later
+    assert pickup[1] == RobotAdapter.DEFAULT_ACTIONS[
+        'delivery_pickup'].duration
+
+
+def test_unknown_action_still_finishes_immediately():
+    adapter, bridge = make_adapter()
+
+    execution = run_action(adapter, 'teleop')
+
+    # otherwise a task nobody implemented would stall forever
+    execution.finished.assert_called_once()
+    bridge.show_action_feedback.assert_not_called()
+
+
+def test_stop_cancels_an_action_in_progress():
+    adapter, _ = make_adapter()
+    execution = run_action(adapter, 'delivery_pickup')
+
+    adapter.stop(MagicMock())
+
+    assert adapter.action_execution is None
+    # the timer must not finish an execution that was stopped
+    fire_action_timer(adapter)
+    execution.finished.assert_not_called()
+
+
+def test_action_settings_are_configurable():
+    from toio_fleet_adapter.robot_adapter import ActionSettings
+    bridge = MagicMock()
+    adapter = RobotAdapter(
+        'toio1', MagicMock(), MagicMock(), bridge, MagicMock(),
+        action_settings={'delivery_pickup': ActionSettings(
+            duration=0.5, color=(1.0, 0.0, 0.0), sound_id=3)})
+
+    run_action(adapter, 'delivery_pickup')
+
+    assert adapter.node.create_timer.call_args[0][0] == 0.5
+    assert bridge.show_action_feedback.call_args[0] == (
+        (1.0, 0.0, 0.0), 0.5, 3)

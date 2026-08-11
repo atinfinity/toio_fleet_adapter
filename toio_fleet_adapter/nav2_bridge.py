@@ -40,7 +40,9 @@ from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 import rclpy.time
 from sensor_msgs.msg import BatteryState
+from std_msgs.msg import UInt8
 from tf2_ros import TransformException
+from toio_msgs.msg import Led
 
 # Nav goal terminal states as reported by get_nav_status()
 NAV_STATUS_ACTIVE = 'active'
@@ -115,6 +117,11 @@ class ToioNav2Bridge:
             BatteryState, f'{prefix}/toio/battery_state', self._battery_cb, 10)
         self._cmd_vel_pub = node.create_publisher(
             Twist, f'{prefix}/cmd_vel', 10)
+        # Visual / audible feedback while an action holds the robot
+        self._led_pub = node.create_publisher(
+            Led, f'{prefix}/toio/led_timed', 10)
+        self._sound_pub = node.create_publisher(
+            UInt8, f'{prefix}/toio/sound', 10)
 
     # ------------------------------------------------------------------
     # State
@@ -373,6 +380,18 @@ class ToioNav2Bridge:
         if timer is not None:
             timer.cancel()
             self.node.destroy_timer(timer)
+
+    def show_action_feedback(self, color, duration, sound_id):
+        """Light the indicator for `duration` and play a chime once."""
+        msg = Led()
+        msg.color.r, msg.color.g, msg.color.b = [float(c) for c in color]
+        msg.color.a = 1.0
+        # Let the cube time the light out: sending the duration with the
+        # command means no "turn it off" message has to survive the wait
+        msg.duration_ms = min(
+            int(duration * 1000.0), Led.DURATION_MAX_MS)
+        self._led_pub.publish(msg)
+        self._sound_pub.publish(UInt8(data=int(sound_id)))
 
     def is_escaping(self):
         """Report whether an escape drive is in progress."""

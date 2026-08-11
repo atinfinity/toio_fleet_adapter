@@ -39,6 +39,7 @@ from tf2_ros.transform_listener import TransformListener
 import yaml
 
 from .nav2_bridge import ToioNav2Bridge
+from .robot_adapter import ActionSettings
 from .robot_adapter import RobotAdapter
 from .ros_connections import FleetRosInterfaces
 
@@ -76,6 +77,13 @@ def main(argv=sys.argv):
         'robot_state_update_frequency', 10.0)
     pose_timeout = toio_config.get('pose_timeout', 5.0)
     escape_config = toio_config.get('escape', {})
+    action_settings = {
+        category: ActionSettings(
+            duration=float(cfg.get('duration', 3.0)),
+            color=tuple(cfg.get('color', (0.0, 1.0, 0.0))),
+            sound_id=int(cfg.get('sound', 6)))
+        for category, cfg in toio_config.get('actions', {}).items()
+    } or None
 
     fleet_name = fleet_config.fleet_name
     node = rclpy.node.Node(f'{fleet_name}_command_handle')
@@ -138,7 +146,8 @@ def main(argv=sys.argv):
         robots[robot_name] = RobotAdapter(
             robot_name, robot_config, node, bridge, fleet_handle,
             wait_for_action_notice=toio_config.get(
-                'wait_for_action_notice', False))
+                'wait_for_action_notice', False),
+            action_settings=action_settings)
 
     # Lane closure / speed limit / action notice interfaces. Held so the
     # subscriptions outlive this scope.
