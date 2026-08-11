@@ -169,9 +169,12 @@ def test_escape_reverses_after_repeated_failures(ros_env):
 
     assert wait_until(lambda: len(received) > 0)
     assert received[0].linear.x == pytest.approx(-bridge.escape_speed)
-    # The drive ends by itself and leaves the robot stopped
-    assert wait_until(lambda: not bridge.is_escaping(), timeout=3.0)
-    assert received[-1].linear.x == pytest.approx(0.0)
+    # The drive ends by itself and leaves the robot stopped. is_escaping()
+    # goes false the instant the stop is published, so waiting on that alone
+    # can run the assertion while the stop is still in flight.
+    assert wait_until(
+        lambda: received[-1].linear.x == pytest.approx(0.0), timeout=3.0)
+    assert not bridge.is_escaping()
 
 
 def test_escape_waits_for_the_failure_threshold(ros_env):
