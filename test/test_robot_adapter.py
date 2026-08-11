@@ -301,6 +301,51 @@ def test_stop_during_dock_cancels_and_releases():
     assert adapter.execution is None
 
 
+def test_dock_is_skipped_when_a_peer_is_on_the_dock_pose():
+    bridge = MagicMock()
+    # a peer parked 2 cm from the dock pose: the cube's built-in motion
+    # cannot see it and would push into it
+    adapter = RobotAdapter(
+        'toio1', MagicMock(), MagicMock(), bridge, MagicMock(),
+        dock_peer_clearance=0.05,
+        peer_positions=lambda: [[0.06, -0.1, 0.0]])
+    adapter.update_handle = MagicMock()
+
+    execution = start_dock(adapter, bridge)
+
+    bridge.dock.assert_not_called()
+    execution.finished.assert_called_once()
+    assert adapter.dock_phase is None
+
+
+def test_dock_proceeds_when_peers_are_clear():
+    bridge = MagicMock()
+    adapter = RobotAdapter(
+        'toio1', MagicMock(), MagicMock(), bridge, MagicMock(),
+        dock_peer_clearance=0.05,
+        peer_positions=lambda: [[0.25, -0.1, 0.0]])
+    adapter.update_handle = MagicMock()
+
+    execution = start_dock(adapter, bridge)
+
+    bridge.dock.assert_called_once()
+    execution.finished.assert_not_called()
+
+
+def test_dock_is_skipped_when_a_peer_position_is_unknown():
+    bridge = MagicMock()
+    # a robot whose pose is stale could be anywhere, including on the target
+    adapter = RobotAdapter(
+        'toio1', MagicMock(), MagicMock(), bridge, MagicMock(),
+        peer_positions=lambda: [None])
+    adapter.update_handle = MagicMock()
+
+    execution = start_dock(adapter, bridge)
+
+    bridge.dock.assert_not_called()
+    execution.finished.assert_called_once()
+
+
 def test_dock_disabled_by_config_uses_plain_nav2():
     bridge = MagicMock()
     adapter = RobotAdapter(

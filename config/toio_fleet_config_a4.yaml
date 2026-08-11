@@ -100,6 +100,11 @@ toio:
     # a peer is actually seen driving through a docking robot.
     override_schedule: false
     hold: 10.0               # [s] how long that reservation lasts
+    # The cube's built-in motion cannot see the costmaps that keep Nav2 off
+    # other robots, so a dock pose with something parked on it gets pushed
+    # into. Skip the precise phase when a peer is nearer than this to the
+    # dock pose. 0.05 > the 0.032 m cube, so contact is not possible.
+    peer_clearance: 0.05     # [m]
   robots:
     toio1:
       namespace: "toio1"

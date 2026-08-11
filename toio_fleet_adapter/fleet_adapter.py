@@ -134,6 +134,19 @@ def main(argv=sys.argv):
     tf_listener  # Avoid unused variable warning
 
     robots = {}
+
+    def peer_positions_of(name):
+        """Positions of the other robots, None for any whose pose is stale."""
+        def positions():
+            out = []
+            for peer_name, peer in robots.items():
+                if peer_name == name:
+                    continue
+                data = peer.bridge.get_data()
+                out.append(data.position if data is not None else None)
+            return out
+        return positions
+
     for robot_name in fleet_config.known_robots:
         robot_config = fleet_config.get_known_robot_configuration(robot_name)
         settings = robot_settings.get(robot_name, {})
@@ -160,7 +173,10 @@ def main(argv=sys.argv):
             dock_enabled=dock_config.get('enabled', True),
             dock_override_schedule=dock_config.get(
                 'override_schedule', False),
-            dock_hold=float(dock_config.get('hold', 10.0)))
+            dock_hold=float(dock_config.get('hold', 10.0)),
+            dock_peer_clearance=float(
+                dock_config.get('peer_clearance', 0.05)),
+            peer_positions=peer_positions_of(robot_name))
 
     # Lane closure / speed limit / action notice interfaces. Held so the
     # subscriptions outlive this scope.

@@ -15,6 +15,7 @@
 """RMF EasyFullControl robot adapter for a single toio cube."""
 
 from dataclasses import dataclass
+import math
 import threading
 
 import rmf_adapter.easy_full_control as rmf_easy
@@ -54,7 +55,8 @@ class RobotAdapter:
     def __init__(self, name, configuration, node, bridge, fleet_handle,
                  wait_for_action_notice=False, action_settings=None,
                  dock_enabled=True, dock_override_schedule=False,
-                 dock_hold=10.0):
+                 dock_hold=10.0, dock_peer_clearance=0.05,
+                 peer_positions=None):
         self.name = name
         self.configuration = configuration
         self.node = node
@@ -72,6 +74,10 @@ class RobotAdapter:
         self.dock_enabled = dock_enabled
         self.dock_override_schedule = dock_override_schedule
         self.dock_hold = dock_hold
+        self.dock_peer_clearance = dock_peer_clearance
+        # Returns the other robots' positions, or None when this fleet has
+        # no way to know them (then docking is only as safe as the map)
+        self.peer_positions = peer_positions
         self.dock_phase = None
         self.dock_stubbornness = None
         # This fleet declares no performable actions, so an action that is
@@ -285,6 +291,10 @@ class RobotAdapter:
             self.dock_phase = None
             return False
 
+        if not self._dock_target_is_clear():
+            self.dock_phase = None
+            return False
+
         if self.dock_override_schedule:
             # The cube's built-in motion follows a path RMF did not plan.
             # Publishing it keeps a peer from planning through the dock pose
@@ -304,6 +314,35 @@ class RobotAdapter:
         self.attempt_cmd_until_success(
             cmd=self.bridge.dock,
             args=(self.cmd_id, self.destination.position))
+        return True
+
+    def _dock_target_is_clear(self):
+        """
+        Check that no peer robot is standing on the dock pose.
+
+        The cube's built-in target motion drives straight to a Position ID
+        and cannot see the costmaps that keep Nav2 off other robots, so it
+        would push into anything parked on the target. Nav2 has already
+        brought the robot to the waypoint by this point, and a peer close
+        enough to matter means the approach stopped short of it.
+        """
+        if self.peer_positions is None:
+            return True
+        target = self.destination.position
+        for position in self.peer_positions():
+            if position is None:
+                # A robot whose pose is unknown could be anywhere, including
+                # on the dock pose
+                self.node.get_logger().warn(
+                    f'[{self.name}] not docking: a peer position is unknown')
+                return False
+            distance = math.hypot(
+                position[0] - target[0], position[1] - target[1])
+            if distance < self.dock_peer_clearance:
+                self.node.get_logger().warn(
+                    f'[{self.name}] not docking: a peer is {distance:.3f} m '
+                    f'from the dock pose; completing on the Nav2 result alone')
+                return False
         return True
 
     def _release_dock_stubbornness(self):

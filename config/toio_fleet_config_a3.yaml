@@ -95,6 +95,7 @@ toio:
     server_timeout: 1.0      # [s] bounded wait for /<ns>/dock_to_pose
     override_schedule: false
     hold: 10.0               # [s] how long that reservation lasts
+    peer_clearance: 0.05     # [m] skip the precise phase if a peer is nearer
   robots:
     toio1:
       namespace: "toio1"
