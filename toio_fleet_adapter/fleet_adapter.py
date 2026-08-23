@@ -78,6 +78,7 @@ def main(argv=sys.argv):
     pose_timeout = toio_config.get('pose_timeout', 5.0)
     escape_config = toio_config.get('escape', {})
     dock_config = toio_config.get('dock', {})
+    retry_config = toio_config.get('navigate_retry', {})
     # Below this SoC RMF issues a ChargeBattery task as soon as the robot is
     # registered. A real cube does not charge on the mat, so it stays parked
     # on its charger and never yields in traffic negotiation
@@ -182,7 +183,11 @@ def main(argv=sys.argv):
             dock_hold=float(dock_config.get('hold', 10.0)),
             dock_peer_clearance=float(
                 dock_config.get('peer_clearance', 0.05)),
-            peer_positions=peer_positions_of(robot_name))
+            peer_positions=peer_positions_of(robot_name),
+            retry_initial_delay=float(
+                retry_config.get('initial_delay', 1.0)),
+            retry_max_delay=float(retry_config.get('max_delay', 5.0)),
+            retry_backoff=float(retry_config.get('backoff', 2.0)))
         robots[robot_name].recharge_threshold = recharge_threshold
 
     # Lane closure / speed limit / action notice interfaces. Held so the
