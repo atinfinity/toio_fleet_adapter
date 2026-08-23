@@ -95,6 +95,10 @@ class ToioNav2Bridge:
         self._lock = threading.Lock()
         self._position = None
         self._pose_received_at = None
+        # Set once get_data() has returned a position. Distinguishes a robot
+        # that is configured but was never on the mat (its pose is simply
+        # absent) from one that was seen and then lost (could be anywhere).
+        self._ever_reported = False
         # The simulation does not publish a battery level, so assume a
         # full battery until the first message arrives
         self._battery_soc = 1.0
@@ -177,6 +181,7 @@ class ToioNav2Bridge:
                 and time.monotonic() - self._pose_received_at
                 <= self.pose_timeout)
             if fresh:
+                self._ever_reported = True
                 return RobotUpdateData(
                     self.map_name, list(self._position), self._battery_soc)
             battery_soc = self._battery_soc
@@ -184,7 +189,14 @@ class ToioNav2Bridge:
         position = self._position_from_tf()
         if position is None:
             return None
+        with self._lock:
+            self._ever_reported = True
         return RobotUpdateData(self.map_name, position, battery_soc)
+
+    def has_ever_reported(self):
+        """Whether get_data() has returned a position at least once."""
+        with self._lock:
+            return self._ever_reported
 
     def _position_from_tf(self):
         """Fall back to TF map -> base_frame (used in simulation)."""

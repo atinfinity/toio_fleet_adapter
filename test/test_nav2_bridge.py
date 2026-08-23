@@ -563,3 +563,31 @@ def test_get_data_goes_stale_without_updates(ros_env):
 
     # Without a TF fallback the data must go stale after pose_timeout
     assert wait_until(lambda: bridge.get_data() is None, timeout=2.0)
+
+
+def test_has_ever_reported_tracks_the_first_position(ros_env):
+    node, helper, _ = ros_env
+    bridge = make_bridge(node, pose_timeout=0.2)
+    pose_pub = helper.create_publisher(PoseStamped, f'/{NS}/toio/pose', 10)
+
+    # Configured but never on the mat: no position, never reported
+    assert bridge.get_data() is None
+    assert bridge.has_ever_reported() is False
+
+    pose_pub.publish(pose_msg(0.1, -0.1, 0.0))
+    assert wait_until(lambda: bridge.get_data() is not None)
+    assert bridge.has_ever_reported() is True
+
+    # Seen and then lost (BLE drop, lifted off the mat): the position goes
+    # stale but the robot keeps counting as one that could be anywhere
+    assert wait_until(lambda: bridge.get_data() is None, timeout=2.0)
+    assert bridge.has_ever_reported() is True
+
+
+def test_has_ever_reported_counts_the_tf_fallback(ros_env):
+    node, _, _ = ros_env
+    bridge = make_bridge(node, tf_buffer=FakeTfBuffer(0.15, -0.10, 0.0))
+
+    assert bridge.has_ever_reported() is False
+    assert bridge.get_data() is not None
+    assert bridge.has_ever_reported() is True
