@@ -17,6 +17,7 @@
 from dataclasses import dataclass
 import math
 import threading
+import time
 
 import rmf_adapter.easy_full_control as rmf_easy
 
@@ -56,7 +57,8 @@ class RobotAdapter:
                  wait_for_action_notice=False, action_settings=None,
                  dock_enabled=True, dock_override_schedule=False,
                  dock_hold=10.0, dock_peer_clearance=0.05,
-                 peer_positions=None):
+                 peer_positions=None, retry_initial_delay=1.0,
+                 retry_max_delay=5.0, retry_backoff=2.0):
         self.name = name
         self.configuration = configuration
         self.node = node
@@ -67,6 +69,17 @@ class RobotAdapter:
         self.destination = None
         self.cmd_id = 0
         self.issue_cmd_thread = None
+        # Re-issue of a failed Nav2 goal. The first retry is immediate (a
+        # transient failure should not stall the task), every further
+        # consecutive failure waits retry_delay, which grows by retry_backoff
+        # up to retry_max_delay. Without this a goal that Nav2 keeps
+        # rejecting - e.g. one sitting inside a peer's costmap - was resent
+        # at the update rate, ~10 Hz (toio_fleet_adapter#21).
+        self.retry_initial_delay = retry_initial_delay
+        self.retry_max_delay = retry_max_delay
+        self.retry_backoff = retry_backoff
+        self._retry_delay = 0.0
+        self._retry_at = None
         self.cancel_cmd_event = threading.Event()
         # Docking. dock_phase and dock_stubbornness are written from the RMF
         # worker thread (navigate/stop) and read from the update loop, the
@@ -113,6 +126,8 @@ class RobotAdapter:
         # `dock` is a read-only property on the binding, not a method
         dock_name = destination.dock if self.dock_enabled else None
         self.dock_phase = DOCK_PHASE_APPROACH if dock_name else None
+        self._retry_delay = 0.0
+        self._retry_at = None
         # Defensive: a command superseded without a stop() would otherwise
         # leave peers planning around a reservation nobody is using
         self._release_dock_stubbornness()
@@ -231,10 +246,23 @@ class RobotAdapter:
             return None
         if status == NAV_STATUS_FAILED:
             # Nav2 aborted or rejected the goal: re-issue it so a
-            # transient failure does not strand the task
-            self.node.get_logger().warn(
-                f'[{self.name}] Nav2 goal failed for cmd_id '
-                f'{self.cmd_id}; retrying')
+            # transient failure does not strand the task, but back off
+            # between consecutive failures instead of hammering Nav2
+            now = time.monotonic()
+            if self._retry_at is None:
+                self._retry_at = now + self._retry_delay
+                self.node.get_logger().warn(
+                    f'[{self.name}] Nav2 goal failed for cmd_id '
+                    f'{self.cmd_id}; retrying'
+                    + (f' in {self._retry_delay:.1f} s'
+                       if self._retry_delay > 0 else ''))
+            if now < self._retry_at:
+                return self.execution.identifier
+            self._retry_at = None
+            self._retry_delay = min(
+                max(self.retry_initial_delay,
+                    self._retry_delay * self.retry_backoff),
+                self.retry_max_delay)
             self.cmd_id += 1
             self.attempt_cmd_until_success(
                 cmd=self.bridge.navigate,

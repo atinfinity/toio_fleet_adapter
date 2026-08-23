@@ -49,6 +49,9 @@ toioは32mm角、A3マットは0.42 x 0.30 mで、いずれもRMFの想定する
 | `escape.duration` | 2.0 | 後退時間 [s](実機実測で約0.058 m) |
 | `escape.max_attempts` | 3 | ロボット毎の脱出回数上限(ゴール成功でリセット) |
 | `escape.bounds` | なし | 後退後の位置がこの範囲 `[x_min, y_min, x_max, y_max]` を出るなら脱出しない(マット外逸走防止。マット毎に設定) |
+| `navigate_retry.initial_delay` | 1.0 | Nav2ゴールが続けて失敗したときの再発行待ち [s]。最初の1回は待たずに再発行する(一時的な失敗でタスクを止めないため) |
+| `navigate_retry.max_delay` | 5.0 | 待ち時間の上限 [s] |
+| `navigate_retry.backoff` | 2.0 | 連続失敗ごとの待ち時間の倍率。ゴール成功または新しいコマンドでリセット |
 
 `dock.*` の動作については [docking.md](docking.md) を参照。
 

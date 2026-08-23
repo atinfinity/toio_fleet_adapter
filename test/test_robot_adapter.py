@@ -468,3 +468,61 @@ def test_action_settings_are_configurable():
     assert adapter.node.create_timer.call_args[0][0] == 0.5
     assert bridge.show_action_feedback.call_args[0] == (
         (1.0, 0.0, 0.0), 0.5, 3)
+
+
+def test_consecutive_failures_back_off_before_retrying(monkeypatch):
+    adapter, bridge = make_adapter()
+    bridge.get_nav_status.return_value = NAV_STATUS_FAILED
+    bridge.navigate.return_value = True
+    adapter.execution = MagicMock()
+    adapter.destination = make_destination()
+    adapter.cmd_id = 1
+    clock = [100.0]
+    monkeypatch.setattr(
+        'toio_fleet_adapter.robot_adapter.time.monotonic', lambda: clock[0])
+
+    # First failure: retried at once (cmd_id 2), as before
+    adapter.update(MagicMock())
+    wait_for_cmd_thread(adapter)
+    assert adapter.cmd_id == 2
+
+    # Still failing: the next retry waits retry_initial_delay (1 s) ...
+    adapter.update(MagicMock())
+    clock[0] += 0.5
+    adapter.update(MagicMock())
+    assert adapter.cmd_id == 2
+    # ... and goes out once it has elapsed (cmd_id 3)
+    clock[0] += 0.6
+    adapter.update(MagicMock())
+    wait_for_cmd_thread(adapter)
+    assert adapter.cmd_id == 3
+
+    # The delay doubles (2 s) and is capped at retry_max_delay (5 s)
+    adapter.update(MagicMock())
+    clock[0] += 1.5
+    adapter.update(MagicMock())
+    assert adapter.cmd_id == 3
+    clock[0] += 0.6
+    adapter.update(MagicMock())
+    wait_for_cmd_thread(adapter)
+    assert adapter.cmd_id == 4
+    for expected in (5, 6):          # 4 s, then capped at 5 s
+        adapter.update(MagicMock())
+        clock[0] += 5.1
+        adapter.update(MagicMock())
+        wait_for_cmd_thread(adapter)
+        assert adapter.cmd_id == expected
+    assert adapter._retry_delay == 5.0
+
+
+def test_retry_backoff_resets_on_a_new_command():
+    adapter, bridge = make_adapter()
+    adapter._retry_delay = 4.0
+    adapter._retry_at = 123.0
+    bridge.navigate.return_value = True
+
+    adapter.navigate(make_destination(), MagicMock())
+    wait_for_cmd_thread(adapter)
+
+    assert adapter._retry_delay == 0.0
+    assert adapter._retry_at is None

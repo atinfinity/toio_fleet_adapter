@@ -75,6 +75,16 @@ toio:
   # Reversing out of a peer robot's costmap footprint, which Nav2 cannot do
   # on its own (the planner will not plan from an occupied start and the
   # recovery behaviors refuse to move out of one). See toio_rmf_bringup#5.
+  # Re-issue of a Nav2 goal that failed. The first retry is immediate; each
+  # further consecutive failure waits initial_delay, growing by backoff up to
+  # max_delay (reset when a goal succeeds or a new command arrives). Keeps a
+  # goal that Nav2 keeps rejecting - e.g. one inside a peer's costmap while
+  # that peer is parked - from being resent at the 10 Hz update rate
+  # (toio_fleet_adapter#21).
+  navigate_retry:
+    initial_delay: 1.0       # [s]
+    max_delay: 5.0           # [s]
+    backoff: 2.0
   escape:
     after_failures: 2        # consecutive Nav2 goal failures before reversing
     speed: 0.05              # [m/s]
