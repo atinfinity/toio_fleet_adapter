@@ -78,6 +78,12 @@ def main(argv=sys.argv):
     pose_timeout = toio_config.get('pose_timeout', 5.0)
     escape_config = toio_config.get('escape', {})
     dock_config = toio_config.get('dock', {})
+    # Below this SoC RMF issues a ChargeBattery task as soon as the robot is
+    # registered. A real cube does not charge on the mat, so it stays parked
+    # on its charger and never yields in traffic negotiation
+    # (toio_rmf_bringup#50); warn at registration so the operator notices.
+    recharge_threshold = config_yaml.get('rmf_fleet', {}).get(
+        'recharge_threshold', 0.2)
     action_settings = {
         category: ActionSettings(
             duration=float(cfg.get('duration', 3.0)),
@@ -177,6 +183,7 @@ def main(argv=sys.argv):
             dock_peer_clearance=float(
                 dock_config.get('peer_clearance', 0.05)),
             peer_positions=peer_positions_of(robot_name))
+        robots[robot_name].recharge_threshold = recharge_threshold
 
     # Lane closure / speed limit / action notice interfaces. Held so the
     # subscriptions outlive this scope.
@@ -215,6 +222,15 @@ def update_robot(robot: RobotAdapter):
     state = rmf_easy.RobotState(data.map, data.position, data.battery_soc)
 
     if robot.update_handle is None:
+        threshold = getattr(robot, 'recharge_threshold', None)
+        if threshold is not None and data.battery_soc <= threshold:
+            robot.node.get_logger().warn(
+                f'[{robot.name}] registers at {data.battery_soc * 100:.0f}% '
+                f'battery, at or below recharge_threshold '
+                f'{threshold * 100:.0f}%: RMF will pin it to its charger with '
+                f'a ChargeBattery task and it will not yield to other robots. '
+                f'Charge the cube before running tasks '
+                f'(toio_rmf_bringup#50)')
         robot.update_handle = robot.fleet_handle.add_robot(
             robot.name, state, robot.configuration, robot.make_callbacks())
         return
