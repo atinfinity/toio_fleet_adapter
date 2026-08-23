@@ -39,7 +39,7 @@ toioは32mm角、A3マットは0.42 x 0.30 mで、いずれもRMFの想定する
 | `dock.server_timeout` | 1.0 | `/toioN/dock_to_pose` を待つ上限 [s]。不在の判定は30秒キャッシュされる |
 | `dock.override_schedule` | `false` | ドック中の姿勢をRMFスケジュールに予約する。他機の割り込みは防げるが、コマンド完了ごとにreplanを誘発する |
 | `dock.hold` | 10.0 | その予約の保持時間 [s](`override_schedule: true` のときのみ) |
-| `dock.peer_clearance` | 0.05 | dock姿勢からこの距離以内に他機が居る(または位置不明の機がある)ならフェーズ2をスキップする [m] |
+| `dock.peer_clearance` | 0.05 | dock姿勢からこの距離以内に他機が居る(または一度報告したあと位置を見失った機がある)ならフェーズ2をスキップする [m]。起動以来一度も位置を報告していない機は無視する |
 | `actions.<カテゴリ>.duration` | 3.0 | タイムドアクションの保持時間 [s] |
 | `actions.<カテゴリ>.color` | 緑 | 保持中に点灯するLED色(r/g/b 各0.0-1.0) |
 | `actions.<カテゴリ>.sound` | 6 | 保持開始時に鳴らす効果音ID(toio_ros2参照) |

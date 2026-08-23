@@ -143,14 +143,26 @@ def main(argv=sys.argv):
     robots = {}
 
     def peer_positions_of(name):
-        """Positions of the other robots, None for any whose pose is stale."""
+        """
+        Positions of the other robots, None for any whose pose is stale.
+
+        A peer that has never reported a position since startup is left
+        out: it is configured but not on the mat (switched off, not
+        cloned...), and RMF does not know it either. Treating it as
+        'unknown' disabled dock_to_pose for every other robot whenever one
+        configured cube was absent (toio_fleet_adapter#22). A peer that was
+        seen and then lost still counts as unknown - it could be anywhere.
+        """
         def positions():
             out = []
             for peer_name, peer in robots.items():
                 if peer_name == name:
                     continue
                 data = peer.bridge.get_data()
-                out.append(data.position if data is not None else None)
+                if data is not None:
+                    out.append(data.position)
+                elif peer.bridge.has_ever_reported():
+                    out.append(None)
             return out
         return positions
 
